@@ -877,7 +877,17 @@ if _ENABLED["QUEUE"]:
         """
         return await result_of(_editorial().review_link(news_id))
 
-    @mcp.resource("ui://social-mcps/editorial-publication.html", mime_type="text/html;profile=mcp-app")
+    from urllib.parse import urlsplit
+
+    _review_base = urlsplit(os.getenv("PUBLIC_BASE_URL", ""))
+    _review_origin = f"https://{_review_base.netloc}" if _review_base.scheme == "https" else ""
+    _review_resource_metadata = {"ui": {"prefersBorder": True}}
+    if _review_origin:
+        _review_resource_metadata["ui"]["domain"] = _review_origin
+        _review_resource_metadata["openai/widgetCSP"] = {"redirect_domains": [_review_origin]}
+
+    @mcp.resource("ui://social-mcps/editorial-publication.html", mime_type="text/html;profile=mcp-app",
+                  meta=_review_resource_metadata)
     def editorial_publication_component() -> str:
         return (Path(__file__).parent / "web" / "editorial-publication.html").read_text(encoding="utf-8")
 

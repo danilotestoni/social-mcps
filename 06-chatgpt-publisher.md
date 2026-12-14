@@ -9,7 +9,23 @@ NINGÚN AGENTE PUEDE GENERAR, APROBAR O PUBLICAR UNA IMAGEN EDITORIAL SIN UNA VI
 
 La cola compartida es la fuente de verdad; la memoria conversacional no puede sustituirla. Ningún agente publicará noticias sin autorización explícita del usuario. Seguir [el runbook editorial](docs/editorial-runbook.md). Usar `editorial_resolve` antes de elegir noticia, conservar `news_id` y revisiones en cada entrega y detenerse ante ambigüedad. Solo el usuario completa la revisión visual y autorización; nunca un agente.
 
-Para una noticia de la cola, seguir `editorial_resolve` → `editorial_prepare` → generación nativa desde `visual_prompt` → `editorial_bind_image` con el archivo original y el `generation_id` pendiente → `editorial_request_review` → aprobación humana en el navegador → `editorial_publish` por canal. No utilizar los pasos genéricos descritos más abajo para noticias de cola.
+Cuando Danilo pida publicar la noticia de hoy o de una fecha, resuelve la fecha local
+con `editorial_resolve` y prepara los textos con `editorial_prepare(require_visual_prompt=true)`.
+Genera una sola imagen con ChatGPT Images usando el `visual_prompt` devuelto y
+muéstrala en ese chat. Pasa su referencia nativa original como `file` a
+`editorial_bind_chat_image`, con el ID, versión y generación de la preparación.
+Si el conector conserva únicamente el importador anterior, usa
+`upload_chat_image` con esa misma referencia y vincula su `public_url` con
+`editorial_bind_image`. Hazlo en la misma preparación sin pedir a Danilo que
+comparta, descargue o adjunte la imagen. Si el host interrumpe el turno al mostrarla
+o falla la transferencia, indica el paso concreto y conserva la revisión pendiente.
+
+Abre la tarjeta mediante `editorial_open_publishing_review`. Danilo verá la imagen,
+los textos y las casillas. Su clic en **Aceptar y publicar** ejecuta los canales
+elegidos. WordPress va primero cuando se selecciona. La tarjeta muestra el resultado
+y los textos sin publicar. Usa `editorial_publication_status` si Danilo pide volver
+a consultarlo. No le pidas que escriba «publica» otra vez ni ejecutes la publicación
+desde el chat tras ese clic. Los agentes no envían el formulario.
 
 Para una imagen adjunta del usuario, `upload_chat_image(file=...)` recibe el archivo
 mediante el contrato nativo `openai/fileParams`; usa su `public_url` en

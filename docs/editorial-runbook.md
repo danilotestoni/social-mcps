@@ -8,6 +8,26 @@ Ningún agente publica noticias sin autorización explícita del usuario.
 
 ## Flujo para ChatGPT, Claude y Codex
 
+En Publicador RRSS de ChatGPT, el recorrido de una sola aprobación es
+`editorial_resolve` → `editorial_prepare(require_visual_prompt=true)` → ChatGPT
+Images en el mismo chat → `editorial_bind_chat_image` con la referencia nativa
+del original → `editorial_open_publishing_review`. El usuario selecciona los
+canales y pulsa **Aceptar y publicar**. La tarjeta consulta el resultado por canal
+mediante `editorial_publication_status`. Solo se envían los canales elegidos.
+WordPress va primero si se selecciona. Si se omite, la revisión solo admite
+canales que no dependan de su URL o que tengan una URL de WordPress ya confirmada.
+El fallo de WordPress bloquea los textos que dependan de su enlace.
+
+La revisión de un clic usa un enlace firmado y exige una confirmación web desde
+la página de Social-Mcps. Trátalo como un enlace privado para el revisor. El
+servidor registra primero la aprobación y el trabajo, y reserva cada envío con el
+mismo control de versiones editorial. Si se interrumpe un intento ya reservado,
+consulta y concilia su resultado antes de reintentar. Una recarga o un segundo
+clic muestra el resultado registrado. Si el conector no recibe el original,
+conserva la preparación y comunica el error sin sustituir el archivo ni publicar.
+
+Los pasos siguientes documentan también el formulario anterior de solo aprobación.
+
 1. `editorial_resolve(fecha_prevista="YYYY-MM-DD")` o `news_id` explícito.
    Usa la fecha local del usuario. Cero o varias noticias, publicada o descartada:
    detenerse y pedir aclaración. No seleccionar por memoria ni por el último tema.

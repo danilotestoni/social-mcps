@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Publicación editorial</title>
+<style>
+body{margin:0;padding:16px;font:15px system-ui;color:CanvasText;background:Canvas;color-scheme:light dark}
+h2{font-size:1.15rem;margin:0 0 10px}a,button{font:inherit}a{color:LinkText}
+p{margin:8px 0}.copy{white-space:pre-wrap;overflow-wrap:anywhere}li{margin:6px 0}
+</style>
+<h2>Publicación editorial</h2>
+<p id="status" role="status">Cargando la revisión…</p>
+<a id="open" target="_blank" rel="noopener noreferrer" hidden>Revisar imagen, textos y canales</a>
+<button id="refresh" type="button" hidden>Actualizar resultado</button>
+<div id="report"></div>
+<script>
+const openReview = document.querySelector("#open");
+const status = document.querySelector("#status");
+const refresh = document.querySelector("#refresh");
+const report = document.querySelector("#report");
+const labels = {wordpress:"WordPress", facebook:"Facebook", instagram:"Instagram",
+    linkedin:"LinkedIn", threads:"Threads", x:"X"};
+const pending = new Map();
+let sequence = 0, review, timer, following = false, reading = false, deadline;
+function request(method, params) {
+    return new Promise((resolve, reject) => {
+        const id = ++sequence;
+        const timeout = setTimeout(() => { pending.delete(id); reject(new Error("Tiempo de espera agotado")); }, 20000);
+        pending.set(id, {resolve, reject, timeout});
+        window.parent.postMessage({jsonrpc:"2.0", id, method, params}, "*");
+    });
+}
+function result(data) {
+    return data?.structuredContent ?? (data?.content
+        ? JSON.parse(data.content.find(item => item.type === "text")?.text || "{}")
+        : data);
+}
+function reviewInput(raw) {
+    const data = result(raw)?.data;
+    if (!data?.review_url || !data.news_id || !data.review_id) return;
+    const url = new URL(data.review_url);
+    if (url.protocol !== "https:") return;
+    review = data;
+    openReview.href = url.href;
+    openReview.hidden = false;
+    refresh.hidden = false;
+    status.textContent = "Abre la revisión y elige qué canales publicar.";
+}
+function line(parent, tag, content) {
+    const node = document.createElement(tag);
+    node.textContent = content;
+    parent.append(node);
+    return node;
+}
+function show(value) {
+    if (!["finished", "interrupted"].includes(value.state)) {
+        status.textContent = value.state === "running" ? "Publicando los canales autorizados…" : "Esperando tu aprobación.";
+        return;
+    }
+    following = false;
+    openReview.hidden = true;
+    status.textContent = value.state === "interrupted"
+        ? "La ejecución no se cerró. Comprueba los canales inciertos antes de reintentar."
+        : "Resultado de la publicación";
+    report.replaceChildren();
+    line(report, "h3", "Publicado");
+    const list = document.createElement("ul");
+    report.append(list);
+    for (const [channel, receipt] of Object.entries(value.published)) {
+        const item = line(list, "li", labels[channel] ?? channel);
+        if (receipt.url?.startsWith("https://")) {
+            const link = line(item, "a", " · Ver publicación");
+            link.href = receipt.url;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+        } else if (receipt.id) {
+            line(item, "span", ` · Referencia ${receipt.id}`);
+        }
+    }
+    if (!Object.keys(value.published).length) line(list, "li", "Ningún canal confirmado.");
+    line(report, "h3", "Textos sin publicar");
+    for (const [channel, row] of Object.entries(value.unpublished)) {
+        const details = document.createElement("details");
+        report.append(details);
+        line(details, "summary", `${labels[channel] ?? channel} · ${row.reason}`);
+        line(details, "p", Object.values(row.payload).join("\n\n")).className = "copy";
+    }
+}
+async function poll() {
+    if (!review || reading) return;
+    reading = true;
+    clearTimeout(timer);
+    try {
+        const args = {news_id:review.news_id, review_id:review.review_id};
+        const raw = await request("tools/call", {name:"editorial_publication_status", arguments:args});
+        const value = result(raw);
+        if (!value?.success) throw new Error(value?.error || "No se pudo leer el resultado.");
+        show(value.data);
+    } catch {
+        status.textContent = "No se pudo actualizar el resultado. Puedes volver a consultarlo.";
+    } finally {
+        reading = false;
+        if (following && Date.now() < deadline) timer = setTimeout(poll, 8000);
+    }
+}
+window.addEventListener("message", event => {
+    if (event.source !== window.parent) return;
+    const msg = event.data;
+    if (msg?.method === "ui/notifications/tool-result") reviewInput(msg.params);
+    const task = pending.get(msg?.id);
+    if (task) {
+        pending.delete(msg.id);
+        clearTimeout(task.timeout);
+        if (msg.error) task.reject(msg.error);
+        else task.resolve(msg.result);
+    }
+});
+openReview.addEventListener("click", event => {
+    following = true;
+    deadline = Date.now() + 1800000;
+    poll();
+    if (window.openai?.openExternal) {
+        event.preventDefault();
+        window.openai.openExternal({href:openReview.href});
+    }
+});
+refresh.addEventListener("click", poll);
+reviewInput(window.openai?.toolOutput);
+request("ui/initialize", {appInfo:{name:"Revisión editorial",version:"1.0.0"},
+    appCapabilities:{availableDisplayModes:["inline"]},protocolVersion:"2026-01-26"}).then(() => {
+    window.parent.postMessage({jsonrpc:"2.0",method:"ui/notifications/initialized",params:{}}, "*");
+    if (typeof ResizeObserver !== "undefined") new ResizeObserver(() =>
+        window.parent.postMessage({jsonrpc:"2.0",method:"ui/notifications/size-changed",
+            params:{height:document.documentElement.scrollHeight}}, "*")).observe(document.body);
+}).catch(() => { if (!review) status.textContent = "No se pudo abrir la tarjeta de revisión."; });
+</script>
+</html>

@@ -5,6 +5,7 @@ import asyncio
 import io
 import json
 import time
+from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 import httpx
@@ -107,9 +108,9 @@ class EditorialService:
         flow.active(item)
         return item
 
-    async def prepare(self, news_id, expected_version, payloads, actor):
+    async def prepare(self, news_id, expected_version, payloads, actor, require_visual_prompt=False):
         saved = await self.queue.transition(news_id, expected_version,
-                                            lambda item: flow.begin(item, payloads, actor))
+                                            lambda item: flow.begin(item, payloads, actor, require_visual_prompt))
         for channel, payload in saved["editorial"]["payloads"].items():
             if channel in LIMITS:
                 _logger.info("%s", json.dumps({
@@ -142,14 +143,31 @@ class EditorialService:
             return data, mime
         return await download_image(source_url, temp_base_url=self.base_url)
 
-    async def bind(self, news_id, expected_version, generation_id, source_url, actor):
+    async def _binding_item(self, news_id, expected_version, generation_id):
         # Check identity before making any download/storage side effect.
         item = await self.queue.get_item(news_id)
         flow.active(item)
         flow.check(item["version"] == expected_version, "Versión obsoleta.")
         flow.check(item.get("editorial", {}).get("generation_id") == generation_id, "Generación incorrecta.")
+        flow.check(not item["editorial"].get("image"), "La generación ya tiene una imagen vinculada.")
+        return item
+
+    async def bind(self, news_id, expected_version, generation_id, source_url, actor):
+        item = await self._binding_item(news_id, expected_version, generation_id)
         data, _ = await self._download_bound_image(source_url)
         return await self.bind_bytes(item, generation_id, data, source_url, actor)
+
+    async def bind_chat_image(self, news_id, expected_version, generation_id, file, actor):
+        from tools.chatgpt_file_tools import _download_file
+
+        item = await self._binding_item(news_id, expected_version, generation_id)
+        flow.check(bool(file.file_id.strip()), "Falta la referencia al original de ChatGPT.")
+        try:
+            data, _ = await _download_file(file.download_url)
+        except ValueError as exc:
+            raise flow.EditorialError(str(exc)) from exc
+        # A signed attachment URL must not be persisted in the editorial record.
+        return await self.bind_bytes(item, generation_id, data, "ChatGPT Images", actor)
 
     async def bind_bytes(self, item, generation_id, data, source_url, actor):
         news_id = item["id"]
@@ -185,14 +203,16 @@ class EditorialService:
         return await self.queue.transition(news_id, expected_version,
                                            lambda item: flow.bind(item, generation_id, asset, actor))
 
-    async def review_link(self, news_id):
+    async def review_link(self, news_id, publish_on_accept=False):
         item = await self.queue.get_item(news_id)
         flow.active(item)
         e = item.get("editorial", {})
         flow.check(e.get("image") and self.base_url, "Falta imagen/base URL pública.")
         await self.verify_review_assets(e)
-        token = mint("editorial-review:" + news_id + ":" + e["review_id"], int(time.time()) + 1800)
+        kind = "editorial-publish-review" if publish_on_accept else "editorial-review"
+        token = mint(kind + ":" + news_id + ":" + e["review_id"], int(time.time()) + 1800)
         return {"review_url": self.base_url + "/editorial-review/" + token,
+                "news_id": news_id, "review_id": e["review_id"],
                 "instruction": "El usuario debe abrir el enlace, inspeccionar la imagen y autorizar. "
                                "Los agentes nunca rellenan ni envían este formulario."}
 
@@ -212,6 +232,90 @@ class EditorialService:
         for asset in assets:
             await self.queue.read_asset(asset)
 
+    async def accept_and_publish(self, item, channels, actor, observation):
+        news_id = item["id"]
+        e = item["editorial"]
+        flow.check(all(c in self.context for c in channels), "Hay un canal elegido que no está disponible.")
+        wp = item.get("canales", {}).get("wordpress", {})
+        if "wordpress" not in channels and wp.get("estado") != "publicado":
+            dependent = [c for c in channels if "[WORDPRESS_URL]" in e["payloads"].get(c, {}).get("text", "")]
+            flow.check(not dependent, "Selecciona WordPress o desmarca los canales que enlazan al artículo.")
+        await self.verify_review_assets(e, channels)
+
+        def accept(current):
+            flow.check(not current["editorial"].get("publication_job"),
+                       "Esta revisión ya fue aceptada. Consulta el resultado.")
+            flow.approve(current, e["review_id"], actor, observation, True, True, channels)
+            current["editorial"]["publication_job"] = {"state": "running", "started_at": flow.now(), "errors": {}}
+
+        await self.queue.transition(news_id, item["version"], accept)
+        errors = {}
+        for channel in sorted(channels, key=lambda channel: channel != "wordpress"):
+            try:
+                await self.publish(news_id, e["news_revision"], e["image_revision"], channel, actor)
+            except flow.EditorialError as exc:
+                errors[channel] = str(exc)
+            except Exception:
+                errors[channel] = "No se pudo confirmar el resultado. Comprueba el estado antes de reintentar."
+
+        def finish(current):
+            editor = current["editorial"]
+            flow.check(editor["review_id"] == e["review_id"], "La revisión cambió durante la publicación.")
+            editor["publication_job"].update(state="finished", errors=errors, finished_at=flow.now())
+
+        for _ in range(5):
+            current = await self.queue.get_item(news_id)
+            try:
+                return self.publication_summary(await self.queue.transition(news_id, current["version"], finish))
+            except QueueConflictError:
+                continue
+        return self.publication_summary(await self.queue.get_item(news_id))
+
+    @staticmethod
+    def publication_summary(item):
+        e = item["editorial"]
+        job = e.get("publication_job") or {}
+        state = job.get("state", "waiting")
+        if state == "running":
+            started = datetime.fromisoformat(job["started_at"])
+            if (datetime.now(timezone.utc) - started).total_seconds() > 900:
+                state = "interrupted"
+        chosen = set((e.get("approval") or {}).get("channels", []))
+        published = {}
+        remaining = {}
+        for channel, payload in e["payloads"].items():
+            record = item.get("canales", {}).get(channel, {})
+            if record.get("estado") in ("publicado", "publicada"):
+                external_id = str(record["id"]) if record.get("id") else None
+                url = record.get("url")
+                if not url and external_id:
+                    if channel == "linkedin" and external_id.startswith(("urn:li:share:", "urn:li:ugcPost:")):
+                        url = f"https://www.linkedin.com/feed/update/{external_id}/"
+                    elif channel == "facebook":
+                        segments = external_id.split("_")
+                        if len(segments) == 2 and all(segment.isdecimal() for segment in segments):
+                            page, post = segments
+                            url = f"https://www.facebook.com/{page}/posts/{post}"
+                        elif external_id.isdecimal():
+                            url = f"https://www.facebook.com/{external_id}"
+                published[channel] = {"url": url, "id": external_id}
+                continue
+            attempt = e.get("attempts", {}).get(channel, {})
+            reason = job.get("errors", {}).get(channel)
+            if attempt.get("state") in ("reserved", "uncertain"):
+                reason = "Resultado incierto. Comprueba el canal antes de reintentar."
+            elif not reason:
+                reason = "Pendiente de confirmación." if channel in chosen else "Canal sin autorizar."
+            remaining[channel] = {"payload": payload, "reason": reason}
+        return {"news_id": item["id"], "state": state,
+                "published": published, "unpublished": remaining}
+
+    async def publication_status(self, news_id, review_id):
+        item = await self.queue.get_item(news_id)
+        flow.check(item.get("editorial", {}).get("review_id") == review_id,
+                   "Esta revisión ya no es la vigente.")
+        return self.publication_summary(item)
+
     def asset_url(self, item, channel=None):
         e = item["editorial"]
         asset = flow.image_for_channel(e, channel)
@@ -223,7 +327,8 @@ class EditorialService:
         flow.validate(item, news_revision, image_revision, channel)
         flow.check(channel in self.context and self.base_url, "Canal/base URL no configurado.")
         payload = dict(item["editorial"]["payloads"][channel])
-        if channel != "wordpress" and "wordpress" in item["editorial"]["payloads"]:
+        if (channel != "wordpress" and not item["editorial"].get("publication_job")
+                and "wordpress" in item["editorial"]["payloads"]):
             flow.check(item.get("canales", {}).get("wordpress", {}).get("estado") == "publicado",
                        "Publica y confirma WordPress primero.")
         if any("[WORDPRESS_URL]" in value for value in payload.values()):
@@ -247,6 +352,16 @@ class EditorialService:
             result = await self._dispatch(channel, payload, self.asset_url(item, channel))
         except Exception:
             result = {"success": False, "error": "API externa incierta; reconciliar manualmente."}
+        if channel == "instagram" and result.get("success") and isinstance(result.get("data"), dict):
+            receipt = result["data"]
+            if receipt.get("media_id") and not receipt.get("permalink"):
+                try:
+                    media = await asyncio.wait_for(self.context[channel].get_media(10), timeout=5)
+                    receipt["permalink"] = next(
+                        (post.permalink for post in media if str(post.id) == str(receipt["media_id"])), None,
+                    )
+                except Exception:
+                    pass  # The confirmed media ID is sufficient even when lookup fails.
         for _ in range(5):
             current = await self.queue.get_item(news_id)
             try:

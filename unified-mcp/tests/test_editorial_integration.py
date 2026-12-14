@@ -21,6 +21,7 @@ from core import editorial as flow
 from core.editorial_http import EditorialHTTP, reconcile
 from tools.editorial_tools import EditorialService, download_image, guard_generic
 from tools.gcs_temp_storage_tools import upload_temp_image
+from tools.chatgpt_file_tools import ChatGPTFile
 
 
 class Bucket:
@@ -88,6 +89,87 @@ async def ready(queue, news_id="nvidia", approved=True):
             current, current["editorial"]["review_id"], "Dani", "Veo el ordenador NVIDIA DGX Spark",
             True, True, ["facebook", "threads"]))
     return service, item
+
+
+def test_native_image_and_one_click_publication_summary(queue, monkeypatch):
+    monkeypatch.setenv("MCP_AUTH_TOKEN", "test-key")
+
+    async def scenario():
+        service = EditorialService(queue, {c: object() for c in ("wordpress", "facebook", "threads")},
+                                   "https://test.example")
+        item = await queue.create_item("single", 1, "2026-12-15",
+                                       "Texto privado\n\n## Prompt de imagen\nUna hoja verde\n\n## Facebook\nTexto",
+                                       None, "editor")
+        payloads = {"wordpress": {"title": "Una hoja", "content": "<p>Una hoja</p>"},
+                    "facebook": {"text": "Una hoja [WORDPRESS_URL]"},
+                    "threads": {"text": "Texto no elegido"}}
+        item = await service.prepare("single", item["version"], payloads, "editor", require_visual_prompt=True)
+        assert item["editorial"]["visual_prompt"] == "Una hoja verde"
+        stream = io.BytesIO()
+        Image.new("RGB", (400, 400), "green").save(stream, "PNG")
+        data = stream.getvalue()
+        file = ChatGPTFile(file_id="file_test", download_url="https://files.oaiusercontent.com/image?sig=private")
+        with patch("tools.chatgpt_file_tools._download_file", AsyncMock(return_value=(data, "image/png"))):
+            item = await service.bind_chat_image("single", item["version"], item["editorial"]["generation_id"],
+                                                 file, "editor")
+        assert item["editorial"]["image"]["sha256"] == hashlib.sha256(data).hexdigest()
+        assert item["editorial"]["image"]["source_url"] == "ChatGPT Images"
+        success = {"wordpress": {"id": 13, "status": "publish", "url": "https://news.example/leaf"},
+                   "facebook": {"post_id": "fb-1", "url": "https://social.example/leaf"}}
+        async def dispatch(channel, payload, _url):
+            if channel == "facebook":
+                assert payload["text"] == "Una hoja https://news.example/leaf"
+            return {"success": True, "data": success[channel]}
+        service._dispatch = AsyncMock(side_effect=dispatch)
+        review = await service.review_link("single", publish_on_accept=True)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(EditorialHTTP(None, service)),
+                                     base_url=service.base_url) as browser:
+            page = await browser.get(review["review_url"])
+            assert page.status_code == 200 and "Aceptar y publicar" in page.text
+            assert page.headers["referrer-policy"] == "strict-origin"
+            service._dispatch.assert_not_awaited()
+            form = {"version": item["version"], "action": "publish_selected", "channel": ["facebook", "wordpress"]}
+            assert (await browser.post(review["review_url"], data=form)).status_code == 409
+            contradictory = {**form, "channel": ["facebook"]}
+            assert (await browser.post(review["review_url"], data=contradictory,
+                                       headers={"Origin": service.base_url})).status_code == 409
+            response = await browser.post(review["review_url"], data=form, headers={"Origin": service.base_url})
+            assert response.status_code == 200, response.text
+            assert (await browser.post(review["review_url"], data=form,
+                                       headers={"Origin": service.base_url})).status_code == 200
+        assert [call.args[0] for call in service._dispatch.await_args_list] == ["wordpress", "facebook"]
+        report = await service.publication_status("single", review["review_id"])
+        assert report["state"] == "finished"
+        assert set(report["published"]) == {"wordpress", "facebook"}
+        assert report["unpublished"]["threads"]["payload"] == {"text": "Texto no elegido"}
+    asyncio.run(scenario())
+
+
+def test_one_click_can_publish_an_independent_channel_without_wordpress(queue, monkeypatch):
+    monkeypatch.setenv("MCP_AUTH_TOKEN", "test-key")
+
+    async def scenario():
+        service, item = await ready(queue, approved=False)
+        item = await queue.transition("nvidia", item["version"], lambda current: flow.begin(current, {
+            "wordpress": {"title": "Una hoja", "content": "<p>Una hoja</p>"},
+            "facebook": {"text": "Texto independiente"},
+        }, "editor"))
+        data = io.BytesIO()
+        Image.new("RGB", (480, 480), "green").save(data, "PNG")
+        e = item["editorial"]
+        item = await service.bind_bytes(item, e["generation_id"], data.getvalue(), "fixture", "editor")
+        service._dispatch = AsyncMock(return_value={"success": True, "data": {"post_id": "fb-1"}})
+        report = await service.accept_and_publish(item, ["facebook"], "Dani", "")
+        assert set(report["published"]) == {"facebook"}
+        assert report["unpublished"]["wordpress"]["payload"]["title"] == "Una hoja"
+        assert [call.args[0] for call in service._dispatch.await_args_list] == ["facebook"]
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("heading", ["Prompt de imagen", "Prompt visual (EN)"])
+def test_visual_prompt_uses_only_the_named_section(heading):
+    markdown = f'# Noticia\nTexto privado\n\n## {heading}\n```text\nA green leaf\n```\n\n## Facebook\nTexto aparte'
+    assert flow.visual_prompt_from_news(markdown) == "A green leaf"
 
 
 def test_two_concurrent_agents_make_only_one_external_call(queue, monkeypatch):

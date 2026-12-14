@@ -488,7 +488,7 @@ class AutoOptimizeTests(TestCase):
         raw = base64.b64encode(large_png).decode()
 
         result = asyncio.run(
-            gcs_tools.upload_temp_image(client, image_base64=raw, mime_type="image/png")
+            gcs_tools.upload_temp_image(client, image_base64=raw, mime_type="image/png", auto_optimize=True)
         )
 
         self.assertTrue(result["success"])
@@ -644,7 +644,7 @@ class ChunkedUploadToolTests(TestCase):
 
         result = asyncio.run(
             gcs_tools.finish_temp_image_upload(
-                client, upload_id, total_chunks=total_chunks, mime_type="image/png"
+                client, upload_id, total_chunks=total_chunks, mime_type="image/png", auto_optimize=True
             )
         )
 

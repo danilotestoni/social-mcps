@@ -9,13 +9,15 @@ NINGÚN AGENTE PUEDE GENERAR, APROBAR O PUBLICAR UNA IMAGEN EDITORIAL SIN UNA VI
 
 La cola compartida es la fuente de verdad; la memoria conversacional no puede sustituirla. Ningún agente publicará noticias sin autorización explícita del usuario. Seguir [el runbook editorial](docs/editorial-runbook.md). Usar `editorial_resolve` antes de elegir noticia, conservar `news_id` y revisiones en cada entrega y detenerse ante ambigüedad. Solo el usuario completa la revisión visual y autorización; nunca un agente.
 
-Para una noticia de la cola, seguir `editorial_resolve` → `editorial_prepare` → generación nativa desde `visual_prompt` → `editorial_bind_image` con la URL compartida y el `generation_id` pendiente → `editorial_request_review` → aprobación humana en el navegador → `editorial_publish` por canal. No utilizar los pasos genéricos descritos más abajo para noticias de cola.
+Para una noticia de la cola, seguir `editorial_resolve` → `editorial_prepare` → generación nativa desde `visual_prompt` → `editorial_bind_image` con el archivo original y el `generation_id` pendiente → `editorial_request_review` → aprobación humana en el navegador → `editorial_publish` por canal. No utilizar los pasos genéricos descritos más abajo para noticias de cola.
 
 Para una imagen adjunta del usuario, `upload_chat_image(file=...)` recibe el archivo
 mediante el contrato nativo `openai/fileParams`; usa su `public_url` en
 `editorial_bind_image` para la generación preparada. No pases rutas locales,
 referencias `sandbox:` ni IDs como `image_url`, ni generes otra imagen para sustituirla.
 La subida temporal no sustituye la vinculación, revisión ni aprobación humanas.
+
+Si ChatGPT genera una imagen cuadrada, descárgala con la opción de descarga de la propia imagen y adjunta ese archivo. Un enlace `chatgpt.com/s/…` sirve cuando incluye una referencia inequívoca al original. Si solo contiene una vista previa para redes, el servidor pedirá el archivo original. Revisa también cada variante de canal que aparezca en el formulario de aprobación.
 
 La URL ChatGPT se conserva como origen del activo inmutable. No usar `upload_temp_image`, `wordpress_publish_post` ni otras herramientas genéricas como ruta editorial. WordPress primero; solo el servidor sustituye `[WORDPRESS_URL]` por su URL confirmada. Threads y X siguen siendo solo texto, pero también requieren aprobación editorial. Si la imagen no puede verificarse, se bloquean todos los canales editoriales.
 

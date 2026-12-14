@@ -6,6 +6,7 @@ import re
 from urllib.parse import parse_qs
 
 from core import editorial as flow
+from core.social_text import LIMITS, text_length
 from core.temp_image_tokens import TempImageTokenError, verify
 
 CHANNEL_LABELS = {"wordpress": "WordPress", "linkedin": "LinkedIn", "facebook": "Facebook",
@@ -181,7 +182,7 @@ def _channel_status(item, channel):
     return "", "Pendiente"
 
 
-def render_review(item, asset_url):
+def render_review(item, asset_url, variant_urls=None):
     esc = html.escape
     e = item["editorial"]
     payloads = e["payloads"]
@@ -245,18 +246,27 @@ def render_review(item, asset_url):
         tone, label = _channel_status(item, channel)
         heading, text = _payload_text(channel, payload, wordpress_url)
         is_published = tone == "ok"
-        checked = "" if is_published else " checked"
-        disabled = " disabled" if is_published else ""
+        incompatibility = e["image"].get("blocked_channels", {}).get(channel)
+        checked = "" if is_published or incompatibility else " checked"
+        disabled = " disabled" if is_published or incompatibility else ""
         count = ""
-        if channel == "x":
-            over = " over" if len(text) > 280 else ""
-            count = f'<div class="count{over}">{len(text)}/280 caracteres</div>'
+        if channel in LIMITS:
+            length = text_length(channel, text)
+            over = " over" if length > LIMITS[channel] else ""
+            count = f'<div class="count{over}">{length}/{LIMITS[channel]} caracteres</div>'
         body = (f'<b>{esc(heading)}</b>' if heading else "") + esc(text)
+        media = ""
+        if incompatibility:
+            media = f'<p class="meta">{esc(incompatibility)}</p>'
+        elif variant_urls and channel in variant_urls:
+            width, height = e["image"]["variants"][channel]["dimensions"]
+            media = (f'<div class="hero"><p>Imagen que recibirá este canal · {width} × {height}</p>'
+                     f'<img src="{esc(variant_urls[channel])}" alt="Imagen para {esc(CHANNEL_LABELS[channel])}"></div>')
         cards.append(
             f'<div class="channel"><div class="row"><label class="pick"><input type="checkbox" name="channel" '
             f'value="{esc(channel)}"{checked}{disabled}>{esc(CHANNEL_LABELS.get(channel, channel))}</label>'
             f'<span class="badge {tone}">{label}</span></div>'
-            f'<details><summary>Ver texto</summary><div class="text">{body}</div>{count}</details></div>')
+            f'<details><summary>Ver texto</summary><div class="text">{body}</div>{count}</details>{media}</div>')
 
     locked = bool(uncertain)
     hint = ("Concilia primero los canales inciertos para poder aprobar." if locked else
@@ -304,8 +314,10 @@ class EditorialHTTP:
             item = await self.service.queue.get_item(news_id)
             e = item.get("editorial", {})
             if is_asset:
-                assets = [v.get("image") for v in [e] + item.get("editorial_versions", [])]
-                asset = next((a for a in assets if a and a["sha256"] == identity), None)
+                masters = [v.get("image") for v in [e] + item.get("editorial_versions", [])]
+                assets = [asset for master in masters if master
+                          for asset in (master, *master.get("variants", {}).values())]
+                asset = next((a for a in assets if a["sha256"] == identity), None)
                 flow.check(asset is not None, "Activo no vinculado.")
                 data = await self.service.queue.read_asset(asset)
                 return await self.respond(send, 200, data, asset["mime_type"])
@@ -334,8 +346,8 @@ class EditorialHTTP:
                 # Legacy clients posted two checkboxes; the new page submits a single explicit approval action.
                 decided = value("action") == "approve" or (value("semantic_match") == "yes" and value("authorized") == "yes")
                 flow.check(decided, "Falta la aprobación expresa.")
-                await self.service.queue.read_asset(e["image"])
                 channels = form.get("channel", [])
+                await self.service.verify_review_assets(e, channels)
                 await self.service.queue.transition(news_id, item["version"], lambda current: flow.approve(
                     current, identity, value("actor"), value("observation"), True, True, channels))
                 names = ", ".join(CHANNEL_LABELS.get(c, c) for c in channels)
@@ -343,8 +355,10 @@ class EditorialHTTP:
                     "Aprobación guardada", f"Canales autorizados: {names}.", "ok",
                     "Vuelve al chat y escribe «publica» para iniciar los canales autorizados."),
                     "text/html; charset=utf-8")
-            await self.service.queue.read_asset(e["image"])
-            document = render_review(item, self.service.asset_url(item))
+            await self.service.verify_review_assets(e)
+            variants = {channel: self.service.asset_url(item, channel)
+                        for channel in e["image"].get("variants", {})}
+            document = render_review(item, self.service.asset_url(item), variants)
             await self.respond(send, 200, document, "text/html; charset=utf-8")
         except flow.EditorialError as exc:
             await self.respond(send, 409, message_page("No se ha podido completar", str(exc), "bad",

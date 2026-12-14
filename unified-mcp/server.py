@@ -19,8 +19,22 @@ load_dotenv(_ENV_PATH)
 
 from core.config import env_values, load_consolidated_secrets  # noqa: E402
 from core.logger import get_logger  # noqa: E402
+from core.models import ToolResult  # noqa: E402
+from core.social_text import LIMITS, normalize_social_text, text_length  # noqa: E402
 
 _logger = get_logger(__name__)
+
+
+def _generic_social_text(channel, source):
+    text = normalize_social_text(source)
+    if source and not text.strip():
+        return text, ToolResult(success=False, error="El texto queda vacío tras quitar el formato.").model_dump()
+    if text_length(channel, text) > LIMITS[channel]:
+        return text, ToolResult(success=False,
+                                error=f"{channel}: el texto supera el límite de {LIMITS[channel]} caracteres.").model_dump()
+    _logger.info("social_text_prepared channel=%s changed=%s length=%s",
+                 channel, source != text, text_length(channel, text))
+    return text, None
 
 # No-op locally (unified-mcp/.env keeps working unchanged); on Cloud Run this
 # unpacks the single SOCIAL_MCPS_SECRETS_JSON secret into os.environ before
@@ -260,6 +274,9 @@ if _ENABLED["LINKEDIN"]:
         if not dry_run:
             await ctx.report_progress(0, 100, "Publishing to LinkedIn...")
         lc = ctx.request_context.lifespan_context
+        text, invalid = _generic_social_text("linkedin", text)
+        if invalid:
+            return invalid
         return await li.publish_post(lc["linkedin"], lc["linkedin_person_urn"], text, image_url, image_path, dry_run)
 
     @mcp.tool()
@@ -305,6 +322,9 @@ if _ENABLED["FACEBOOK"]:
                 return checked
         if not dry_run:
             await ctx.report_progress(0, 100, "Publishing to Facebook...")
+        message, invalid = _generic_social_text("facebook", message)
+        if invalid:
+            return invalid
         return await fb.publish_post(ctx.request_context.lifespan_context["facebook"], message, image_url, image_path, dry_run)
 
     @mcp.tool()
@@ -346,6 +366,9 @@ if _ENABLED["INSTAGRAM"]:
                                                      non_editorial, caption, image_url))
             if not checked["success"]:
                 return checked
+        caption, invalid = _generic_social_text("instagram", caption)
+        if invalid:
+            return invalid
         if dry_run:
             return await ig.publish_post(
                 ctx.request_context.lifespan_context["instagram"], caption, image_url, None, dry_run
@@ -408,6 +431,9 @@ if _ENABLED["THREADS"]:
                 return checked
         if not dry_run:
             await ctx.report_progress(0, 100, "Publishing to Threads...")
+        text, invalid = _generic_social_text("threads", text)
+        if invalid:
+            return invalid
         return await th.publish_post(ctx.request_context.lifespan_context["threads"], text, image_url, dry_run)
 
     @mcp.tool()
@@ -494,6 +520,9 @@ if _ENABLED["X"]:
                                                      non_editorial, text, None))
             if not checked["success"]:
                 return checked
+        text, invalid = _generic_social_text("x", text)
+        if invalid:
+            return invalid
         return await x_tools.post_to_x(ctx.request_context.lifespan_context["x"], text, dry_run)
 
 
@@ -585,10 +614,9 @@ if _ENABLED["IMAGE_GEN"]:
             async def bind_generated():
                 details = data["data"]
                 image_bytes = Path(details["local_path"]).read_bytes()
-                asset = await lc["queue"].store_asset(news_id, image_bytes, details["mime_type"],
-                                                       "generated:" + generation_id)
-                return await lc["queue"].transition(news_id, pending["version"],
-                              lambda item: flow.bind(item, generation_id, asset, "generate_image"))
+                return await lc["editorial"].bind_bytes(
+                    pending, generation_id, image_bytes, "generated:" + generation_id, "generate_image",
+                )
             bound = await result_of(bind_generated())
             if not bound["success"]:
                 return bound
@@ -627,7 +655,7 @@ if _ENABLED["GCS_TEMP_STORAGE"]:
         mime_type: str = "image/jpeg",
         filename: str | None = None,
         ttl_seconds: int = 900,
-        auto_optimize: bool = True,
+        auto_optimize: bool = False,
     ) -> dict:
         """
         Uploads an image (e.g. one attached or created directly in the
@@ -644,13 +672,9 @@ if _ENABLED["GCS_TEMP_STORAGE"]:
             it avoids transporting any image bytes through the tool call
             at all, which is the fragile part. If you're in ChatGPT and
             the image (attached OR generated natively) has no URL you
-            know of, use its "Share" feature on that image/message and
-            pass the resulting chatgpt.com/s/... link here directly — this
-            tool detects the HTML share page and automatically extracts
-            and fetches the real public image URL embedded in it (a
-            chatgpt.com/backend-api/estuary/public_content/... link,
-            confirmed genuinely public with no auth needed). No base64,
-            no chunking, no manual link-hunting required.
+            know of, download the original and attach it. A ChatGPT share
+            link works only when it embeds a verifiable original file.
+            Social previews are rejected because they may have added borders.
           - image_base64: a plain base64 string or a data URI
             (data:image/png;base64,...). LAST RESORT — only when no URL
             exists at all (not even a Share link) for a genuinely local
@@ -662,11 +686,9 @@ if _ENABLED["GCS_TEMP_STORAGE"]:
             minutes inside ChatGPT's own sandbox while it prepares the
             base64 chunks, before any call reaches this server at all.
             Exhaust the image_url/Share-link route first.
-        auto_optimize (default true): if the received image is large
-        (>1.5MB or a large resolution), it's automatically downscaled and
-        re-encoded as JPEG before upload — keeps things fast and within
-        every platform's limits. Set to false to upload the exact original
-        bytes untouched.
+        auto_optimize (default false): preserves the original bytes by default.
+        Set true to attempt proportional optimization of an opaque image
+        larger than 1.5 MB. Editorial platform variants are prepared when bound.
         Call delete_temp_image once you're done publishing — don't rely
         on ttl_seconds/the bucket's cleanup rule for prompt deletion,
         those are just safety nets. ttl_seconds defaults to 900 (15 min).
@@ -767,7 +789,7 @@ if _ENABLED["GCS_TEMP_STORAGE"]:
         mime_type: str = "image/jpeg",
         filename: str | None = None,
         ttl_seconds: int = 900,
-        auto_optimize: bool = True,
+        auto_optimize: bool = False,
         expected_sha256: str | None = None,
     ) -> dict:
         """

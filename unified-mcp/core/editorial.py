@@ -7,6 +7,7 @@ import uuid
 from datetime import datetime, timezone
 
 from core.models import QUEUE_CANALES
+from core.social_text import LIMITS, normalize_social_text, text_length
 
 
 class EditorialError(ValueError):
@@ -50,11 +51,20 @@ def begin(item, payloads, actor):
     active(item)
     unlocked(item)
     check(isinstance(payloads, dict) and bool(payloads), "Payloads por canal obligatorios.")
+    prepared = {}
     for channel, payload in payloads.items():
         check(channel in QUEUE_CANALES and isinstance(payload, dict), "Canal/payload inválido.")
         required = {"title", "content"} if channel == "wordpress" else {"text"}
         check(set(payload) == required and all(isinstance(v, str) and v.strip() for v in payload.values()),
               "Payload debe contener solo title/content (WordPress) o text (redes).")
+        if channel == "wordpress":
+            prepared[channel] = dict(payload)
+        else:
+            text = normalize_social_text(payload["text"])
+            check(bool(text.strip()), f"{channel}: el texto queda vacío tras quitar el formato.")
+            check(text_length(channel, text) <= LIMITS[channel],
+                  f"{channel}: el texto supera el límite de {LIMITS[channel]} caracteres.")
+            prepared[channel] = {"text": text}
     old = item.get("editorial", {})
     revision = item.get("news_revision", 1)
     if old and old["content_hash"] != content_hash(item):
@@ -64,8 +74,8 @@ def begin(item, payloads, actor):
     item["news_revision"] = revision
     item["editorial"] = {
         "schema_version": 1, "news_id": item["id"], "news_revision": revision,
-        "content_hash": content_hash(item), "payloads": payloads,
-        "payload_hash": digest(payloads), "image_revision": old.get("image_revision", 0) + 1,
+        "content_hash": content_hash(item), "payloads": prepared,
+        "payload_hash": digest(prepared), "image_revision": old.get("image_revision", 0) + 1,
         "generation_id": uuid.uuid4().hex, "image": None, "approval": None,
         "attempts": {}, "created_at": now(), "created_by": actor,
         "visual_prompt": "Crea una imagen editorial fiel solo a esta noticia. No añadas marcas, "
@@ -91,6 +101,13 @@ def snapshot(e):
                                     "image_revision", "image")})
 
 
+def image_for_channel(e, channel):
+    image = e["image"]
+    check(channel not in image.get("blocked_channels", {}),
+          image.get("blocked_channels", {}).get(channel, "Imagen incompatible con el canal."))
+    return image.get("variants", {}).get(channel, image)
+
+
 def approve(item, review_id, actor, observation, semantic_match, authorized, channels):
     """Only called by the human review HTTP form, never registered as an MCP tool."""
     active(item)
@@ -104,6 +121,8 @@ def approve(item, review_id, actor, observation, semantic_match, authorized, cha
     observation = observation.strip()
     check(channels and len(channels) == len(set(channels)) and set(channels) <= set(e["payloads"]),
           "Selecciona canales preparados.")
+    for channel in channels:
+        image_for_channel(e, channel)
     e["approval"] = {"snapshot": snapshot(e), "channels": channels, "actor": actor,
                      "at": now(), "visual_observation": observation, "semantic_match": True,
                      "publication_authorized": True, "method": "human_review_form"}
@@ -125,6 +144,7 @@ def validate(item, news_revision, image_revision, channel):
     check(approval.get("snapshot") == snapshot(e) and approval.get("semantic_match") is True
           and approval.get("publication_authorized") is True, "Imagen/contenido sin aprobación humana vigente.")
     check(channel in approval.get("channels", []) and channel in e["payloads"], "Canal no autorizado.")
+    image_for_channel(e, channel)
     check(item.get("canales", {}).get(channel, {}).get("estado") not in ("publicado", "publicada"),
           "Canal ya publicado.")
     check(channel not in e["attempts"], "Intento ya reservado/registrado; requiere reconciliación.")

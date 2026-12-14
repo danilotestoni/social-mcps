@@ -18,8 +18,12 @@ Ningún agente publica noticias sin autorización explícita del usuario.
    Es la única sustitución posterior permitida, con la URL confirmada del servidor.
 3. `editorial_prepare(news_id, expected_version, payloads, actor)` conserva una
    generación pendiente, revisiones, hashes y un `visual_prompt` basado en la cola.
+   Facebook, Instagram, LinkedIn, Threads y X guardan el texto normalizado antes
+   de calcular `payload_hash`. WordPress conserva el artículo enriquecido.
 4. Generación nativa de ChatGPT: usa ese prompt, muestra el resultado y solicita
-   el enlace compartido de ESA generación. `editorial_bind_image(news_id,
+   el archivo original de ESA generación. Un enlace compartido sirve si incluye
+   una referencia inequívoca al original. Una vista previa tipo *unfurl* puede
+   contener franjas incrustadas y se rechaza. `editorial_bind_image(news_id,
    expected_version, generation_id, source_url, actor)` descarga, decodifica y
    almacena bytes inmutables. Admite HTTPS OpenAI/ChatGPT/WordPress y enlaces
    temporales firmados del propio servicio; URLs
@@ -36,6 +40,11 @@ Ningún agente publica noticias sin autorización explícita del usuario.
    Si el catálogo aún no muestra `upload_chat_image`, actualiza las herramientas
    del complemento y repite; no des por probada una transferencia no ejecutada.
    No se debe llamar a `upload_temp_image` como sustituto de la vinculación.
+   El servidor conserva los bytes maestros y prepara las variantes de canal
+   antes de la revisión. Para Instagram, una fotografía del feed fuera del
+   intervalo 4:5–1,91:1 requiere otro encuadre. Los demás canales pueden
+   aprobarse con la imagen actual. Para WordPress se intenta bajar de 300 KB
+   cuando la imagen lo necesita y se puede optimizar proporcionalmente.
 5. `editorial_request_review(news_id)` devuelve un enlace de 30 minutos a una página
    adaptada a móvil (también usable en web/app, modo claro y oscuro). El **usuario**
    ve la imagen y el texto de cada canal, desmarca los canales que no quiera y pulsa
@@ -64,7 +73,10 @@ a vincularse y revisarse. No cambia los canales ya publicados ni permite duplica
 Durante intentos reservados/inciertos se bloquean edición, preparación y archivo.
 Las notas y fechas operativas no cambian el texto aprobado.
 
-La aprobación cubre ID, revisiones, hash del contenido, payloads y activo completo.
+La aprobación cubre ID, revisiones, hash del contenido, payloads, activo maestro
+y SHA-256 de las variantes visibles en el formulario. La publicación selecciona
+directamente el activo aprobado para su canal. Las aprobaciones anteriores
+conservan el texto y los bytes con los que se aprobaron.
 Un hash correcto solo identifica bytes: no prueba correspondencia editorial.
 La comprobación semántica es **humana**, no un clasificador visual automático.
 Las pruebas NVIDIA/Claude y Moonshot/Gemini simulan una revisión humana negativa;

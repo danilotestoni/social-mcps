@@ -4,13 +4,14 @@ import base64
 import binascii
 import hashlib
 import hmac
-import io
 import json
 import re
+from urllib.parse import urlsplit
 
 import httpx
 
 from clients.gcs_temp_storage_client import GCSTempStorageClient, GCSTempStorageError
+from core.editorial_images import optimize_temp_image
 from core.errors import describe_exception
 from core.logger import get_logger
 from core.models import ToolResult
@@ -30,14 +31,9 @@ _MAX_BASE64_DECODED_BYTES = 4 * 1024 * 1024  # 4 MB
 _MAX_URL_FETCH_BYTES = 20 * 1024 * 1024  # 20 MB
 _URL_FETCH_TIMEOUT = 30.0
 
-# Auto-optimization: images above this size or dimension get downscaled and
-# re-encoded as JPEG before upload — keeps bucket usage lean and stays
-# comfortably within every target platform's own limits (Instagram, etc.).
-# Best-effort only: if this fails for any reason, the original bytes are
-# uploaded as-is rather than failing the whole operation.
+# Optional transport optimization. Prefer the original for editorial review.
 _AUTO_OPTIMIZE_THRESHOLD_BYTES = 1_500_000  # 1.5 MB
 _AUTO_OPTIMIZE_MAX_DIMENSION = 1600
-_AUTO_OPTIMIZE_JPEG_QUALITY = 85
 
 
 def _decode_image_base64(image_base64: str, default_mime_type: str) -> tuple[bytes, str]:
@@ -86,7 +82,11 @@ def _decode_image_base64(image_base64: str, default_mime_type: str) -> tuple[byt
 # that link instead of failing — turns "paste the share link" into a
 # one-step operation.
 _ESTUARY_URL_RE = re.compile(
-    r"https://chatgpt\.com/backend-api/estuary/public_content/enc/[A-Za-z0-9+/=_-]+"
+    r"https://(?:www\.)?chatgpt\.com/backend-api/estuary/public_content/enc/[A-Za-z0-9+/=_-]+"
+)
+_ESTUARY_PREVIEW_ERROR = (
+    "El enlace solo ofrece una vista previa de ChatGPT. Descarga la imagen original "
+    "desde el chat y adjunta el archivo para publicarla."
 )
 _BROWSER_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -94,42 +94,53 @@ _BROWSER_USER_AGENT = (
 )
 
 
+def _is_original_estuary_url(url: str) -> bool:
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or parsed.hostname not in ("chatgpt.com", "www.chatgpt.com"):
+        return False
+    token = parsed.path.removeprefix("/backend-api/estuary/public_content/enc/")
+    try:
+        padded = token + "=" * (-len(token) % 4)
+        document = json.loads(base64.b64decode(padded, altchars=b"-_", validate=True))
+    except (ValueError, UnicodeError, binascii.Error):
+        return False
+    if not isinstance(document, dict):
+        return False
+    identity = document.get("id")
+    return isinstance(identity, str) and re.fullmatch(r"m_[\w-]+[/:]file_[\w-]+", identity) is not None
+
+
+def _reject_estuary_preview(url: str) -> None:
+    parsed = urlsplit(url)
+    if (parsed.hostname in ("chatgpt.com", "www.chatgpt.com")
+            and parsed.path.startswith("/backend-api/estuary/public_content/enc/")
+            and not _is_original_estuary_url(url)):
+        raise ValueError(_ESTUARY_PREVIEW_ERROR)
+
+
 def _pick_estuary_url(html: str) -> str | None:
-    """
-    A share page can embed several enc/<token> links for the same image
-    (different renditions — thumbnail, link-unfurl preview, markdown
-    embed...). Each token is itself base64 JSON with an "id" field; the
-    direct file reference looks like "m_.../file_..." while the other
-    renditions have extra "sediment:"/"#unfurl"/"#md" fragments in theirs.
-    Prefer a direct reference; fall back to the first match otherwise.
-    """
+    """Only import the original. Social unfurls can contain a laid-out canvas."""
     candidates = _ESTUARY_URL_RE.findall(html)
     if not candidates:
         return None
-
-    def is_direct_file_reference(url: str) -> bool:
-        token = url.rsplit("/", 1)[-1]
-        try:
-            padded = token + "=" * (-len(token) % 4)
-            payload = json.loads(base64.b64decode(padded))
-        except Exception:
-            return False
-        return "sediment" not in str(payload.get("id", ""))
-
-    for candidate in candidates:
-        if is_direct_file_reference(candidate):
-            return candidate
-    return candidates[0]
+    originals = [candidate for candidate in dict.fromkeys(candidates) if _is_original_estuary_url(candidate)]
+    if not originals:
+        raise ValueError(_ESTUARY_PREVIEW_ERROR)
+    if len(originals) > 1:
+        raise ValueError("El enlace contiene varias imágenes originales. Adjunta la imagen que quieres publicar.")
+    return originals[0]
 
 
 async def _fetch_image_url(
     image_url: str, default_mime_type: str, _following_estuary_link: bool = False
 ) -> tuple[bytes, str]:
+    _reject_estuary_preview(image_url)
     try:
         async with httpx.AsyncClient(timeout=_URL_FETCH_TIMEOUT, follow_redirects=True) as client:
             response = await client.get(image_url, headers={"User-Agent": _BROWSER_USER_AGENT})
     except httpx.HTTPError as exc:
-        raise ValueError(f"Could not fetch image_url: {exc}") from exc
+        raise ValueError(f"Could not fetch image_url ({type(exc).__name__}).") from exc
+    _reject_estuary_preview(str(response.url))
 
     if response.status_code >= 400:
         raise ValueError(f"image_url returned HTTP {response.status_code}.")
@@ -172,22 +183,12 @@ def _maybe_optimize(data: bytes, mime_type: str) -> tuple[bytes, str]:
         return data, mime_type
 
     try:
-        from PIL import Image as PILImage
-
-        with PILImage.open(io.BytesIO(data)) as pil_image:
-            if max(pil_image.size) <= _AUTO_OPTIMIZE_MAX_DIMENSION and mime_type == "image/jpeg":
-                return data, mime_type
-            pil_image = pil_image.convert("RGB")
-            pil_image.thumbnail((_AUTO_OPTIMIZE_MAX_DIMENSION, _AUTO_OPTIMIZE_MAX_DIMENSION))
-            buffer = io.BytesIO()
-            pil_image.save(buffer, format="JPEG", quality=_AUTO_OPTIMIZE_JPEG_QUALITY)
-            optimized = buffer.getvalue()
+        optimized = optimize_temp_image(data, _AUTO_OPTIMIZE_MAX_DIMENSION, _AUTO_OPTIMIZE_THRESHOLD_BYTES)
     except Exception as exc:
-        _logger.warning("Could not auto-optimize image, uploading as-is: %s", exc)
+        _logger.warning("Could not auto-optimize image, uploading as-is: %s", type(exc).__name__)
         return data, mime_type
-
-    _logger.info("Auto-optimized image from %d to %d bytes.", len(data), len(optimized))
-    return optimized, "image/jpeg"
+    _logger.info("temp_image_optimized source_bytes=%s result=%s", len(data), optimized.metadata)
+    return optimized.data, optimized.mime
 
 
 async def upload_temp_image(
@@ -197,7 +198,7 @@ async def upload_temp_image(
     mime_type: str = "image/jpeg",
     filename: str | None = None,
     ttl_seconds: int = 900,
-    auto_optimize: bool = True,
+    auto_optimize: bool = False,
 ) -> dict:
     if not image_base64 and not image_url:
         return ToolResult(
@@ -296,7 +297,7 @@ async def finish_temp_image_upload(
     mime_type: str = "image/jpeg",
     filename: str | None = None,
     ttl_seconds: int = 900,
-    auto_optimize: bool = True,
+    auto_optimize: bool = False,
     expected_sha256: str | None = None,
 ) -> dict:
     try:

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import io
+import json
 import sys
 import threading
 from pathlib import Path
@@ -17,6 +20,7 @@ from clients.gcs_queue_client import GCSQueueClient, GCSQueueError, QueueConflic
 from core import editorial as flow
 from core.editorial_http import EditorialHTTP, reconcile
 from tools.editorial_tools import EditorialService, download_image, guard_generic
+from tools.gcs_temp_storage_tools import upload_temp_image
 
 
 class Bucket:
@@ -131,6 +135,147 @@ def test_changed_asset_bytes_block_publish(queue):
         with pytest.raises(GCSQueueError, match="Hash"):
             await service.publish("nvidia", 1, 1, "facebook", "agent")
         service._dispatch.assert_not_called()
+    asyncio.run(scenario())
+
+
+def test_share_import_accepts_original_and_rejects_unfurl_before_downloading_it():
+    prefix = "https://chatgpt.com/backend-api/estuary/public_content/enc/"
+    direct = prefix + base64.urlsafe_b64encode(json.dumps({"id": "m_abc/file_xyz"}).encode()).decode()
+    unfurl = prefix + base64.urlsafe_b64encode(json.dumps({"id": "m_abc:sediment://file_xyz#unfurl"}).encode()).decode()
+    buffer = io.BytesIO()
+    Image.new("RGB", (480, 480), "blue").save(buffer, "PNG")
+    original = buffer.getvalue()
+    calls = []
+
+    def handler(request):
+        url = str(request.url)
+        calls.append(url)
+        if url == direct:
+            return httpx.Response(200, content=original, headers={"content-type": "image/png"})
+        if url.endswith("/original"):
+            return httpx.Response(200, text=f'<img src="{unfurl}"><img src="{direct}">',
+                                  headers={"content-type": "text/html"})
+        if url.endswith("/preview"):
+            return httpx.Response(200, text=f'<img src="{unfurl}">',
+                                  headers={"content-type": "text/html"})
+        raise AssertionError("El importador intentó descargar un recurso inesperado.")
+
+    async def scenario():
+        client = AsyncMock()
+        client.upload_temp_image.return_value = {"size_bytes": len(original)}
+        real_async_client = httpx.AsyncClient
+        with patch("httpx.AsyncClient", side_effect=lambda **opts: real_async_client(
+            transport=httpx.MockTransport(handler), **opts
+        )):
+            assert await download_image("https://chatgpt.com/s/original") == (original, "image/png")
+            with pytest.raises(flow.EditorialError, match="vista previa"):
+                await download_image("https://chatgpt.com/s/preview")
+            with pytest.raises(flow.EditorialError, match="vista previa"):
+                await download_image(unfurl)
+            assert (await upload_temp_image(client, image_url="https://chatgpt.com/s/original"))["success"]
+            rejected = await upload_temp_image(client, image_url="https://chatgpt.com/s/preview")
+            assert not rejected["success"] and "vista previa" in rejected["error"]
+        assert unfurl not in calls
+        client.upload_temp_image.assert_awaited_once()
+        assert client.upload_temp_image.call_args.args[0] == original
+    asyncio.run(scenario())
+
+
+def test_browser_and_publish_receive_identical_approved_variant_and_text(queue, monkeypatch):
+    monkeypatch.setenv("MCP_AUTH_TOKEN", "test-key")
+
+    async def scenario():
+        service = EditorialService(queue, {"facebook": object(), "instagram": object()}, "https://test.example")
+        item = await queue.create_item("variant", 1, "2026-10-08", "Texto original", None, "editor")
+        item = await service.prepare("variant", item["version"], {
+            "instagram": {"text": "**Texto** con [enlace](https://site.test/a)"},
+            "facebook": {"text": "**Texto**"},
+        }, "editor")
+        buffer = io.BytesIO()
+        Image.new("RGB", (800, 800), "teal").save(buffer, "PNG")
+        original = buffer.getvalue()
+        item = await service.bind_bytes(item, item["editorial"]["generation_id"], original, "generated:test", "editor")
+        asset = item["editorial"]["image"]
+        jpeg = asset["variants"]["instagram"]
+        app = EditorialHTTP(None, service)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=service.base_url) as browser:
+            link = (await service.review_link("variant"))["review_url"]
+            preview = await browser.get(link)
+            assert preview.status_code == 200 and service.asset_url(item, "instagram") in preview.text
+            assert "Texto con enlace (https://site.test/a)" in preview.text
+            assert "**Texto**" not in preview.text
+            reviewed_jpeg = await browser.get(service.asset_url(item, "instagram"))
+            assert reviewed_jpeg.headers["content-type"] == "image/jpeg"
+            assert hashlib.sha256(reviewed_jpeg.content).hexdigest() == jpeg["sha256"]
+            assert (await browser.get(service.asset_url(item, "facebook"))).content == original
+            approved = await browser.post(link, data={"action": "approve", "version": item["version"],
+                                                       "channel": ["facebook", "instagram"]})
+            assert approved.status_code == 200
+            queue.list_items = AsyncMock(return_value=[{"id": "variant"}])
+            await guard_generic(queue, True, "Texto personal")
+            with pytest.raises(flow.EditorialError, match="Contenido de cola"):
+                await guard_generic(queue, True, "**Texto**")
+
+            async def dispatch(channel, payload, url):
+                assert channel == "instagram"
+                assert payload["text"] == "Texto con enlace (https://site.test/a)"
+                assert (await browser.get(url)).content == reviewed_jpeg.content
+                return {"success": True, "data": {"media_id": "mock-instagram"}}
+
+            service._dispatch = AsyncMock(side_effect=dispatch)
+            await service.publish("variant", 1, 1, "instagram", "agent")
+            service._dispatch.assert_awaited_once()
+            with pytest.raises(flow.EditorialError, match="ya publicado"):
+                await service.publish("variant", 1, 1, "instagram", "agent")
+            assert "facebook" not in (await queue.get_item("variant"))["editorial"]["attempts"]
+            queue._bucket().values[jpeg["object_name"]] = (jpeg["generation"], b"corrupted")
+            assert (await browser.get(service.asset_url(item, "instagram"))).status_code == 409
+            assert (await browser.get(service.asset_url(item, "facebook"))).content == original
+    asyncio.run(scenario())
+
+
+def test_unsupported_vertical_disables_only_instagram_approval(queue, monkeypatch):
+    monkeypatch.setenv("MCP_AUTH_TOKEN", "test-key")
+
+    async def scenario():
+        service = EditorialService(queue, {"facebook": object(), "instagram": object()}, "https://test.example")
+        item = await queue.create_item("vertical", 1, "2026-10-08", "Texto original", None, "editor")
+        item = await service.prepare("vertical", item["version"],
+                                     {channel: {"text": "Texto"} for channel in service.context}, "editor")
+        buffer = io.BytesIO()
+        Image.new("RGB", (450, 800), "gold").save(buffer, "PNG")
+        item = await service.bind_bytes(item, item["editorial"]["generation_id"],
+                                        buffer.getvalue(), "generated:test", "editor")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(EditorialHTTP(None, service)),
+                                     base_url=service.base_url) as browser:
+            link = (await service.review_link("vertical"))["review_url"]
+            assert 'value="instagram" disabled' in (await browser.get(link)).text
+            for channels, status in ((["instagram"], 409), (["facebook"], 200)):
+                response = await browser.post(link, data={"action": "approve", "version": item["version"],
+                                                          "channel": channels})
+                assert response.status_code == status
+    asyncio.run(scenario())
+
+
+def test_historical_approval_dispatches_original_payload_without_renormalizing(queue, monkeypatch):
+    monkeypatch.setenv("MCP_AUTH_TOKEN", "test-key")
+
+    async def scenario():
+        service, item = await ready(queue, approved=False)
+
+        def historical_approval(current):
+            e = current["editorial"]
+            e["payloads"]["facebook"]["text"] = "**NVIDIA**"
+            e["payload_hash"] = flow.digest(e["payloads"])
+            flow.approve(current, e["review_id"], "Dani", "", True, True, ["facebook"])
+
+        legacy = await queue.transition("nvidia", item["version"], historical_approval)
+        service._dispatch = AsyncMock(return_value={"success": True, "data": {"post_id": "mock-facebook"}})
+        await service.publish("nvidia", 1, 1, "facebook", "agent")
+        service._dispatch.assert_awaited_once()
+        assert service._dispatch.call_args.args[1] == {"text": "**NVIDIA**"}
+        persisted = await queue.get_item("nvidia")
+        assert persisted["editorial"]["approval"]["snapshot"] == legacy["editorial"]["approval"]["snapshot"]
     asyncio.run(scenario())
 
 

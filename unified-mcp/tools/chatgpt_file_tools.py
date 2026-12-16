@@ -13,6 +13,9 @@ from core.models import ToolResult
 
 MAX_BYTES = 12 * 1024 * 1024
 _ALLOWED_HOSTS = ('oaiusercontent.com', 'chatgpt.com', 'openai.com')
+# Azure Blob is shared infrastructure. Admit only the account observed in the
+# native ChatGPT attachment handoff, never the Azure domain or its subdomains.
+_EXACT_ATTACHMENT_HOSTS = frozenset({'oaisdmntprdenmarkeast.blob.core.windows.net'})
 
 
 class ChatGPTFile(BaseModel):
@@ -30,7 +33,9 @@ def _validate_url(url: str) -> None:
         raise ValueError('Adjunto no válido: se recibió una referencia local o un protocolo no HTTPS. ChatGPT debe proporcionar un enlace HTTPS de descarga.')
     if parsed.username or parsed.password or parsed.port not in (None, 443):
         raise ValueError('Adjunto no válido: el enlace contiene credenciales o un puerto no admitido.')
-    if not any(host == domain or host.endswith('.' + domain) for domain in _ALLOWED_HOSTS):
+    if host not in _EXACT_ATTACHMENT_HOSTS and not any(
+        host == domain or host.endswith('.' + domain) for domain in _ALLOWED_HOSTS
+    ):
         # Report only the hostname: never echo the signed path, query or file ID.
         safe_host = host.encode('ascii', errors='backslashreplace').decode('ascii')[:253]
         raise ValueError('Adjunto no válido: se recibió un enlace HTTPS, pero su servidor de descarga no está admitido: ' + safe_host + '.')

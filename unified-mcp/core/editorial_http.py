@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import html
 import re
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 from core import editorial as flow
 from core.social_text import LIMITS, text_length
@@ -182,7 +182,7 @@ def _channel_status(item, channel):
     return "", "Pendiente"
 
 
-def render_review(item, asset_url, variant_urls=None):
+def render_review(item, asset_url, variant_urls=None, publish_on_accept=False, selected_channels=None):
     esc = html.escape
     e = item["editorial"]
     payloads = e["payloads"]
@@ -247,7 +247,8 @@ def render_review(item, asset_url, variant_urls=None):
         heading, text = _payload_text(channel, payload, wordpress_url)
         is_published = tone == "ok"
         incompatibility = e["image"].get("blocked_channels", {}).get(channel)
-        checked = "" if is_published or incompatibility else " checked"
+        checked = "" if (is_published or incompatibility or
+                         (selected_channels is not None and channel not in selected_channels)) else " checked"
         disabled = " disabled" if is_published or incompatibility else ""
         count = ""
         if channel in LIMITS:
@@ -266,12 +267,12 @@ def render_review(item, asset_url, variant_urls=None):
             f'<div class="channel"><div class="row"><label class="pick"><input type="checkbox" name="channel" '
             f'value="{esc(channel)}"{checked}{disabled}>{esc(CHANNEL_LABELS.get(channel, channel))}</label>'
             f'<span class="badge {tone}">{label}</span></div>'
-            f'<details><summary>Ver texto</summary><div class="text">{body}</div>{count}</details>{media}</div>')
+            f'<details{" open" if publish_on_accept else ""}><summary>Ver texto</summary><div class="text">{body}</div>{count}</details>{media}</div>')
 
     locked = bool(uncertain)
     hint = ("Concilia primero los canales inciertos para poder aprobar." if locked else
             "Al aprobar confirmas que la imagen corresponde a esta noticia y autorizas los canales marcados.")
-    button = "Actualizar aprobación" if approved_now else "Aprobar y publicar"
+    button = "Aceptar y publicar" if publish_on_accept else ("Actualizar aprobación" if approved_now else "Aprobar y publicar")
     # While reconciling, the reconciliation button is the main action: never cover it with a sticky bar.
     bar_class = "bar static" if pending else "bar"
     if locked and approved_now:
@@ -279,7 +280,7 @@ def render_review(item, asset_url, variant_urls=None):
     else:
         action = f'<button{" disabled" if locked else ""}>{button}</button><p class="hint">{hint}</p>'
     parts.append(
-        f'<form method="post"><input type="hidden" name="action" value="approve">'
+        f'<form method="post"><input type="hidden" name="action" value="{"publish_selected" if publish_on_accept else "approve"}">'
         f'<input type="hidden" name="version" value="{item["version"]}">'
         f'<section class="card"><h2>Canales y textos</h2>{"".join(cards)}</section>'
         f'<section class="card"><details><summary>Contenido completo de la cola</summary>'
@@ -303,6 +304,7 @@ class EditorialHTTP:
         is_asset = path.startswith("/editorial-asset/")
         if scope["type"] != "http" or not (is_review or is_asset):
             return await self.app(scope, receive, send)
+        publication_started = False
         try:
             method = scope.get("method")
             flow.check(method in (("GET", "POST") if is_review else ("GET",)), "Método no admitido.")
@@ -310,7 +312,9 @@ class EditorialHTTP:
                 kind, news_id, identity = verify(path.rsplit("/", 1)[1]).split(":")
             except (TempImageTokenError, ValueError) as exc:
                 raise flow.EditorialError("Enlace caducado o no válido. Pide uno nuevo en el chat.") from exc
-            flow.check(kind == ("editorial-review" if is_review else "editorial-asset"), "Token de otra finalidad.")
+            kinds = ("editorial-review", "editorial-publish-review") if is_review else ("editorial-asset",)
+            flow.check(kind in kinds, "Token de otra finalidad.")
+            publish_on_accept = kind == "editorial-publish-review"
             item = await self.service.queue.get_item(news_id)
             e = item.get("editorial", {})
             if is_asset:
@@ -326,6 +330,8 @@ class EditorialHTTP:
                 form = await self._read_form(receive)
                 def value(k):
                     return form.get(k, [""])[0]
+                if publish_on_accept and e.get("publication_job") and value("action") == "publish_selected":
+                    return await self.respond(send, 200, self._publication_result(item), "text/html; charset=utf-8")
                 flow.check(value("version") == str(item["version"]),
                            "La noticia ha cambiado desde que abriste la página. Recárgala.")
                 if value("action") == "reconcile":
@@ -343,6 +349,17 @@ class EditorialHTTP:
                               else "Vuelve al chat para continuar.")
                     return await self.respond(send, 200, message_page("Conciliación guardada", done, "ok", status),
                                               "text/html; charset=utf-8")
+                if publish_on_accept:
+                    headers = dict(scope.get("headers", []))
+                    base = urlsplit(self.service.base_url)
+                    origin = f"{base.scheme}://{base.netloc}".encode()
+                    flow.check(headers.get(b"origin") == origin, "Abre la revisión en su página y confirma allí.")
+                    flow.check(value("action") == "publish_selected", "Selecciona los canales y pulsa Aceptar.")
+                    publication_started = True
+                    summary = await self.service.accept_and_publish(
+                        item, form.get("channel", []), value("actor") or "Revisión web", value("observation"),
+                    )
+                    return await self.respond(send, 200, self._publication_result(summary), "text/html; charset=utf-8")
                 # Legacy clients posted two checkboxes; the new page submits a single explicit approval action.
                 decided = value("action") == "approve" or (value("semantic_match") == "yes" and value("authorized") == "yes")
                 flow.check(decided, "Falta la aprobación expresa.")
@@ -358,17 +375,50 @@ class EditorialHTTP:
             await self.service.verify_review_assets(e)
             variants = {channel: self.service.asset_url(item, channel)
                         for channel in e["image"].get("variants", {})}
-            document = render_review(item, self.service.asset_url(item), variants)
-            await self.respond(send, 200, document, "text/html; charset=utf-8")
+            if publish_on_accept and e.get("publication_job"):
+                document = self._publication_result(item)
+            else:
+                query = parse_qs(scope.get("query_string", b"").decode("ascii"), keep_blank_values=True)
+                selected = set(query["channel"]) if "channel" in query and not publish_on_accept else None
+                document = render_review(item, self.service.asset_url(item), variants, publish_on_accept, selected)
+            await self.respond(send, 200, document, "text/html; charset=utf-8",
+                               referrer_policy=b"strict-origin" if publish_on_accept else b"no-referrer")
         except flow.EditorialError as exc:
             await self.respond(send, 409, message_page("No se ha podido completar", str(exc), "bad",
                                                        "No se ha guardado nada. Vuelve atrás o pide un enlace nuevo."),
                                "text/html; charset=utf-8")
         except Exception:
+            if publication_started:
+                return await self.respond(send, 409, message_page(
+                    "Resultado sin confirmar", "Consulta el resultado de esta revisión antes de reintentar.",
+                    "warn"), "text/html; charset=utf-8")
             await self.respond(send, 409, message_page(
                 "No se ha podido completar",
                 "Operación bloqueada: enlace caducado, revisión cambiada o activo inaccesible.", "bad",
                 "No se ha guardado nada. Pide un enlace nuevo en el chat."), "text/html; charset=utf-8")
+
+    @staticmethod
+    def _publication_result(value):
+        from tools.editorial_tools import EditorialService
+
+        summary = value if "unpublished" in value else EditorialService.publication_summary(value)
+        esc = html.escape
+        parts = ['<header><h1>Resultado de publicación</h1></header>']
+        if summary["state"] == "running":
+            parts.append('<p>Procesando los canales autorizados. Puedes consultar el resultado en el chat.</p>')
+        elif summary["state"] == "interrupted":
+            parts.append('<p>La ejecución no se cerró. Comprueba los canales inciertos antes de reintentar.</p>')
+        for channel, row in summary["published"].items():
+            label = esc(CHANNEL_LABELS[channel])
+            url = row.get("url") or ""
+            link = f' · <a href="{esc(url)}">Ver publicación</a>' if url.startswith("https://") else ""
+            parts.append(f'<p>Publicado en {label}{link}</p>')
+        for channel, row in summary["unpublished"].items():
+            label = esc(CHANNEL_LABELS[channel])
+            copy = "\n\n".join(row["payload"].values())
+            parts.append(f'<section class="card"><h2>{label}</h2><p>{esc(row["reason"])}</p>'
+                         f'<div class="text">{esc(copy)}</div></section>')
+        return _page("Resultado de publicación", "".join(parts))
 
     @staticmethod
     async def _read_form(receive):
@@ -383,9 +433,9 @@ class EditorialHTTP:
         return parse_qs(raw.decode(), keep_blank_values=True)
 
     @staticmethod
-    async def respond(send, status, data, mime="text/plain; charset=utf-8"):
+    async def respond(send, status, data, mime="text/plain; charset=utf-8", referrer_policy=b"no-referrer"):
         await send({"type": "http.response.start", "status": status, "headers": [
             (b"content-type", mime.encode()), (b"cache-control", b"no-store"),
-            (b"referrer-policy", b"no-referrer"), (b"x-content-type-options", b"nosniff"),
+            (b"referrer-policy", referrer_policy), (b"x-content-type-options", b"nosniff"),
             (b"content-security-policy", b"default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")]})
         await send({"type": "http.response.body", "body": data})

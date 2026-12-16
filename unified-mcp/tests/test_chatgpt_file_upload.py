@@ -35,6 +35,36 @@ def test_uploaded_file_preserves_original_bytes_and_hash():
     assert result['data']['sha256'] == hashlib.sha256(raw).hexdigest()
 
 
+def test_native_generated_file_on_exact_blob_host_preserves_original():
+    raw = image_bytes()
+    url = 'https://oaisdmntprdenmarkeast.blob.core.windows.net/container/image.png?sig=mock-signed'
+
+    def handler(req):
+        assert str(req.url) == url
+        return httpx.Response(200, content=raw)
+
+    result, client = run_upload(handler, url)
+    assert result['success'] is True
+    assert result['data']['sha256'] == hashlib.sha256(raw).hexdigest()
+    client.upload_temp_image.assert_awaited_once_with(raw, 'image/png', filename=None, ttl_seconds=900)
+
+
+@pytest.mark.parametrize('url', [
+    'https://other.blob.core.windows.net/images/image.png',
+    'https://sub.oaisdmntprdenmarkeast.blob.core.windows.net/image.png',
+    'https://oaisdmntprdenmarkeast.blob.core.windows.net.evil.example/image.png',
+    'https://oaisdmntprdenmarkeast.blob.core.windows.net:8443/image.png',
+    'http://oaisdmntprdenmarkeast.blob.core.windows.net/image.png',
+])
+def test_blob_exception_is_exact_and_requires_https(url):
+    def no_request(req):
+        pytest.fail('Untrusted URL was requested')
+
+    result, client = run_upload(no_request, url)
+    assert result['success'] is False
+    client.upload_temp_image.assert_not_awaited()
+
+
 @pytest.mark.parametrize('url', ['/mnt/data/image.png','sandbox:/mnt/data/image.png','https://evil.example/i','https://files.oaiusercontent.com.evil.example/i','https://files.oaiusercontent.com@127.0.0.1/i'])
 def test_untrusted_file_url_never_requested(url):
     def no_request(req):
@@ -48,7 +78,7 @@ def test_redirect_to_untrusted_host_blocked():
     requests=[]
     def handler(req):
         requests.append(req)
-        return httpx.Response(302, headers={'location':'https://evil.example/i'})
+        return httpx.Response(302, headers={'location':'https://other.blob.core.windows.net/i'})
     result, client = run_upload(handler)
     assert result['success'] is False and len(requests)==1
     client.upload_temp_image.assert_not_awaited()

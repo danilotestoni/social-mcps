@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from datetime import datetime, timezone
 
@@ -37,6 +38,12 @@ def active(item):
 
 
 def unlocked(item):
+    e = item.get("editorial", {})
+    job = e.get("publication_job") or {}
+    if job.get("state") == "running":
+        started = datetime.fromisoformat(job["started_at"])
+        check((datetime.now(timezone.utc) - started).total_seconds() > 900,
+              "La publicación de esta edición sigue en curso.")
     check(not any(a["state"] in ("reserved", "uncertain")
                   for a in item.get("editorial", {}).get("attempts", {}).values()),
           "Hay un intento reservado o incierto: reconciliar antes de modificar.")
@@ -47,7 +54,21 @@ def audit(item, event, actor):
     item.setdefault("editorial_history", []).append({"event": event, "actor": actor, "at": now()})
 
 
-def begin(item, payloads, actor):
+def visual_prompt_from_news(markdown):
+    sections = re.split(r"(?m)^ {0,3}#{1,6}[ \t]+", markdown)
+    prompts = []
+    for section in sections[1:]:
+        title, _, body = section.partition("\n")
+        if re.fullmatch(r"prompt (?:de imagen|visual)(?: \(en\))?", title.strip(), re.IGNORECASE):
+            body = body.strip()
+            body = re.sub(r"\A```[^\n]*\n([\s\S]*?)\n```\Z", r"\1", body).strip()
+            if body:
+                prompts.append(body)
+    check(len(prompts) == 1, "La noticia necesita una única sección con su prompt de imagen.")
+    return prompts[0]
+
+
+def begin(item, payloads, actor, require_visual_prompt=False):
     active(item)
     unlocked(item)
     check(isinstance(payloads, dict) and bool(payloads), "Payloads por canal obligatorios.")
@@ -78,8 +99,11 @@ def begin(item, payloads, actor):
         "payload_hash": digest(prepared), "image_revision": old.get("image_revision", 0) + 1,
         "generation_id": uuid.uuid4().hex, "image": None, "approval": None,
         "attempts": {}, "created_at": now(), "created_by": actor,
-        "visual_prompt": "Crea una imagen editorial fiel solo a esta noticia. No añadas marcas, "
-                         "productos ni cifras ajenos. Contenido de la cola:\n" + item["contenido_markdown"],
+        "visual_prompt": (
+            visual_prompt_from_news(item["contenido_markdown"]) if require_visual_prompt else
+            "Crea una imagen editorial fiel solo a esta noticia. No añadas marcas, "
+            "productos ni cifras ajenos. Contenido de la cola:\n" + item["contenido_markdown"]
+        ),
     }
     audit(item, "generation_started", actor)
 

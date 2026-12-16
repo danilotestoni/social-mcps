@@ -244,3 +244,9 @@ El servidor arranca con transport `streamable-http` (variable `MCP_TRANSPORT`) p
 ## Integridad editorial: noticias e imágenes
 
 El flujo de la cola utiliza `editorial_resolve`, `editorial_prepare`, `editorial_bind_image`, `editorial_request_review` y `editorial_publish`. Consulta [el runbook](docs/editorial-runbook.md) para revisión visual humana, aprobación, reservas, reconciliación y rollback. Las herramientas genéricas requieren `non_editorial=true` para publicaciones ajenas cuando hay cola configurada. Los históricos no reciben aprobaciones automáticas.
+
+`editorial_request_review` también ofrece una tarjeta MCP Apps con la imagen
+vinculada, los textos y el estado editorial. Conserva el enlace web de aprobación
+y puede pedir a ChatGPT que continúe después de leer la autorización persistente.
+Consulta [la guía de revisión en ChatGPT](docs/editorial-mcp-app.md) para conocer
+el alcance actual, configurar el conector y ejecutar las pruebas.

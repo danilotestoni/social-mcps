@@ -32,6 +32,8 @@ jobs:
         run: |
           node tests/test_chunk_upload.cjs web/chunk-upload.html
           node tests/test_copy_link.cjs web/chunk-upload.html
+          node tests/test_editorial_publication_widget.cjs web/editorial-publication.html
+          node tests/test_editorial_review_widget.cjs web/editorial-review.html
 
       - name: Run tests
         working-directory: unified-mcp

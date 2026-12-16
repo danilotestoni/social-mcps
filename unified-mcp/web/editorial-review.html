@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Revisión editorial</title>
+<style>
+:root{color-scheme:light dark}body{margin:0;padding:16px;background:Canvas;color:CanvasText;font:15px system-ui}
+main{max-width:760px;margin:auto}h2,h3{margin:.5em 0}img{max-width:100%;height:auto;border-radius:8px}
+details,fieldset{border:1px solid GrayText;border-radius:8px;margin:8px 0;padding:10px}
+summary,label,button,a{cursor:pointer}button,input,textarea{font:inherit}button,a{padding:7px;display:inline-block}
+.copy{white-space:pre-wrap;overflow-wrap:anywhere}.controls{display:flex;gap:6px;flex-wrap:wrap}
+textarea{box-sizing:border-box;width:100%} [hidden]{display:none!important}
+</style>
+<main>
+<h2 id="title">Revisión editorial</h2>
+<p id="identity"></p><p id="status" role="status">Cargando la revisión…</p>
+<p id="summary"></p><div id="image"></div>
+<section id="controls" hidden>
+  <div class="controls"><button id="all">Seleccionar todos</button><button id="none">Deseleccionar todos</button></div>
+  <div id="channels"></div>
+  <p id="dependency"></p>
+  <div class="controls">
+    <button id="approve">Autorizar en el formulario web</button>
+    <button id="reject">Rechazar / Solicitar cambios</button>
+    <button id="refresh">Consultar estado</button>
+    <button id="continue" hidden>Continuar publicación</button>
+    <button id="copy" hidden>Copiar mensaje</button>
+  </div>
+  <a id="fallback" target="_blank" rel="noopener noreferrer">Abrir revisión web</a>
+  <section id="changes" hidden><label for="notes">Cambios solicitados (opcional)</label>
+    <textarea id="notes" maxlength="1000"></textarea><button id="sendChanges">Enviar cambios al chat</button></section>
+  <textarea id="manual" hidden readonly aria-label="Mensaje de continuación"></textarea>
+</section>
+</main>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+let review, snapshot, parentOrigin, sequence = 0, initializing = false, bridgeReady = false, reading = false, autoContinueOnFocus = false, sending = false;
+const pending = new Map(), selected = new Set();
+const labels = {wordpress:"WordPress", linkedin:"LinkedIn", facebook:"Facebook", instagram:"Instagram", threads:"Threads", x:"X"};
+function rpc(method, params) {
+    return new Promise((resolve, reject) => {
+        const id = ++sequence;
+        const timer = setTimeout(() => { pending.delete(id); reject(new Error("Sin respuesta del cliente")); }, 6000);
+        pending.set(id, {resolve, reject, timer});
+        window.parent.postMessage({jsonrpc:"2.0", id, method, params}, parentOrigin || "*");
+    });
+}
+function unpack(value) {
+    return value?.structuredContent ?? (value?.content
+        ? JSON.parse(value.content.find(part => part.type === "text")?.text || "{}")
+        : value);
+}
+function ingest(raw) {
+    const data = unpack(raw)?.data;
+    if (!data?.news_id || !data.review_id || !data.review_url) return;
+    const url = new URL(data.review_url);
+    if (url.protocol !== "https:" || !url.pathname.startsWith("/editorial-review/")) return;
+    if (review?.review_id !== data.review_id) { selected.clear(); snapshot = null; }
+    review = data;
+    el("fallback").href = url.href;
+    el("controls").hidden = false;
+    refresh();
+}
+window.addEventListener("message", event => {
+    if (event.source !== window.parent || event.data?.jsonrpc !== "2.0") return;
+    if (parentOrigin && event.origin !== parentOrigin) return;
+    const msg = event.data;
+    const task = pending.get(msg.id);
+    if (!parentOrigin && !(initializing && task)) return;
+    if (!parentOrigin) parentOrigin = event.origin === "null" ? undefined : event.origin;
+    if (task) {
+        pending.delete(msg.id);
+        clearTimeout(task.timer);
+        if (msg.error) task.reject(Object.assign(new Error("Solicitud rechazada por el cliente"), {code:msg.error.code}));
+        else task.resolve(msg.result);
+    }
+    if (msg.method === "ui/notifications/tool-result") ingest(msg.params);
+    if (msg.method === "ui/notifications/host-context-changed") setTheme(msg.params?.theme);
+    if (msg.method === "ui/notifications/tool-input" && !review) el("status").textContent = "Preparando la revisión…";
+});
+function setTheme(theme) {
+    if (["light","dark"].includes(theme)) document.documentElement.style.colorScheme = theme;
+}
+function add(parent, tag, value) {
+    const node = document.createElement(tag); node.textContent = value; parent.append(node); return node;
+}
+function image(parent, asset, alt) {
+    const url = new URL(asset.url);
+    if (url.origin !== new URL(review.review_url).origin || !url.pathname.startsWith("/editorial-asset/")) return;
+    const node = add(parent, "img", "");
+    node.alt = alt; node.src = url.href; node.referrerPolicy = "no-referrer";
+    add(parent, "p", [asset.dimensions?.join(" × "), asset.format].filter(Boolean).join(" · "));
+}
+function refreshSelection() {
+    const wpNeeded = [...selected].some(channel =>
+        Object.values(snapshot?.unpublished[channel]?.payload || {}).some(text => text.includes("[WORDPRESS_URL]")));
+    const conflict = wpNeeded && !selected.has("wordpress") && !snapshot.published.wordpress?.url;
+    el("dependency").textContent = conflict ? "La selección incluye textos que necesitan el enlace de WordPress." : "";
+    el("approve").disabled = !!snapshot?.approved || selected.size === 0 || conflict;
+}
+function render(state) {
+    if (!snapshot) for (const channel of Object.keys(state.unpublished)) {
+        if (!state.blocked_channels[channel]) selected.add(channel);
+    }
+    snapshot = state;
+    el("title").textContent = state.title;
+    el("identity").textContent = [state.news_id, state.date].filter(Boolean).join(" · ");
+    el("summary").textContent = state.summary;
+    el("image").replaceChildren();
+    image(el("image"), state.image, "Imagen editorial vinculada");
+    el("channels").replaceChildren();
+    for (const [channel, receipt] of Object.entries(state.published)) {
+        const row = add(el("channels"), "p", `${labels[channel]} · Publicado`);
+        if (receipt.url?.startsWith("https://")) {
+            const link = add(row, "a", "Ver publicación");
+            link.href = receipt.url; link.target = "_blank"; link.rel = "noopener noreferrer";
+        }
+    }
+    for (const [channel, row] of Object.entries(state.unpublished)) {
+        const detail = add(el("channels"), "details", "");
+        const header = add(detail, "summary", labels[channel]);
+        const check = add(add(detail, "label", " Autorizar este canal "), "input", "");
+        check.type = "checkbox"; check.checked = state.approved ? state.authorized_channels.includes(channel) : selected.has(channel);
+        check.disabled = !!state.blocked_channels[channel] || state.approved;
+        check.addEventListener("change", () => { if (check.checked) selected.add(channel); else selected.delete(channel); refreshSelection(); });
+        if (state.blocked_channels[channel]) add(detail, "p", state.blocked_channels[channel]);
+        else if (state.approved) add(detail, "p", row.reason);
+        add(detail, "p", Object.values(row.payload).join("\n\n")).className = "copy";
+        if (state.variants[channel]) image(detail, state.variants[channel], `Variante para ${header.textContent}`);
+    }
+    const finished = state.approved && state.authorized_channels.every(channel => state.published[channel]);
+    el("status").textContent = finished ? "Publicado en los canales autorizados."
+        : state.approved ? "Autorización registrada. Publicación pendiente de confirmación." : "Pendiente de revisión.";
+    el("continue").hidden = el("copy").hidden = !state.approved || finished;
+    el("all").disabled = el("none").disabled = el("reject").disabled = state.approved;
+    refreshSelection();
+}
+async function refresh() {
+    if (!review || reading) return;
+    reading = true;
+    try {
+        const args = {news_id:review.news_id, review_id:review.review_id};
+        let reply;
+        if (bridgeReady) {
+            try { reply = await rpc("tools/call", {name:"editorial_review_state", arguments:args}); }
+            catch (error) { if (error.code !== -32601) throw error; }
+        }
+        if (!reply) reply = await window.openai?.callTool?.("editorial_review_state", args);
+        const value = unpack(reply);
+        if (!value?.success) throw new Error(value?.error || "No se pudo consultar la revisión.");
+        const needsContinuation = autoContinueOnFocus && value.data.approved && !snapshot?.approved;
+        render(value.data);
+        if (needsContinuation) { autoContinueOnFocus = false; await sendContinuation(); }
+    } catch (error) {
+        el("status").textContent = error.message || "No se pudo leer la revisión. Usa el enlace web.";
+    } finally { reading = false; }
+}
+function message() {
+    return `He autorizado la publicación editorial de la noticia ${snapshot.news_id} (noticia ${snapshot.news_revision}, imagen ${snapshot.image_revision}). Comprueba la autorización persistente con editorial_resolve. Usa editorial_publish solo para los canales autorizados, respetando el orden y las protecciones contra duplicados. Muéstrame el resultado final.`;
+}
+async function notify(prompt) {
+    if (bridgeReady) {
+        try {
+            const result = await rpc("ui/message", {role:"user", content:[{type:"text", text:prompt}]});
+            if (result?.isError) throw new Error("El cliente rechazó el mensaje");
+            return;
+        } catch (error) {
+            if (error.code !== -32601) throw error;
+        }
+    }
+    if (typeof window.openai?.sendFollowUpMessage !== "function") throw new Error("El cliente no admite continuación automática");
+    await window.openai.sendFollowUpMessage({prompt, scrollToBottom:true});
+}
+async function sendContinuation() {
+    if (!snapshot?.approved || sending) return;
+    sending = true; el("continue").disabled = true;
+    try {
+        await notify(message());
+        el("status").textContent = "Continuación solicitada. Publicación pendiente de confirmación.";
+    } catch {
+        el("status").textContent = "La autorización sigue registrada. Puedes reintentar la continuación o copiar el mensaje.";
+    } finally { sending = false; el("continue").disabled = false; }
+}
+for (const [id, value] of [["all", true], ["none", false]]) el(id).onclick = () => {
+    if (!snapshot || snapshot.approved) return;
+    selected.clear();
+    if (value) for (const channel of Object.keys(snapshot.unpublished)) if (!snapshot.blocked_channels[channel]) selected.add(channel);
+    render(snapshot);
+};
+el("approve").onclick = () => {
+    if (!snapshot || el("approve").disabled) return;
+    autoContinueOnFocus = true;
+    const url = new URL(review.review_url);
+    for (const channel of selected) url.searchParams.append("channel", channel);
+    el("fallback").href = url.href;
+    el("fallback").click();
+};
+el("fallback").onclick = () => { autoContinueOnFocus = true; };
+el("refresh").onclick = refresh;
+el("continue").onclick = sendContinuation;
+el("reject").onclick = () => { el("changes").hidden = false; el("notes").focus(); };
+el("sendChanges").onclick = async () => {
+    if (!snapshot || snapshot.approved) return;
+    const draft = `No autorizo la revisión de ${snapshot.news_id}. No publiques nada. Cambios solicitados: ${el("notes").value.slice(0, 1000)}`;
+    try { await notify(draft); el("status").textContent = "Cambios enviados. Sin autorización."; }
+    catch { el("manual").hidden = false; el("manual").value = draft; el("manual").select(); }
+};
+el("copy").onclick = async () => {
+    const draft = message();
+    try { await navigator.clipboard.writeText(draft); }
+    catch { el("manual").hidden = false; el("manual").value = draft; el("manual").select(); }
+};
+window.addEventListener("focus", () => { if (autoContinueOnFocus) refresh(); });
+initializing = true;
+rpc("ui/initialize", {appInfo:{name:"Revisión editorial", version:"1.0.0"}, appCapabilities:{}, protocolVersion:"2026-01-26"})
+    .then(result => {
+        bridgeReady = true; initializing = false; setTheme(result.hostContext?.theme);
+        window.parent.postMessage({jsonrpc:"2.0", method:"ui/notifications/initialized"}, parentOrigin || "*");
+        if (typeof ResizeObserver !== "undefined") new ResizeObserver(() =>
+            window.parent.postMessage({jsonrpc:"2.0", method:"ui/notifications/size-changed",
+                params:{height:document.documentElement.scrollHeight}}, parentOrigin || "*")).observe(document.body);
+        ingest(window.openai?.toolOutput);
+    }).catch(() => { initializing = false; ingest(window.openai?.toolOutput); });
+</script>
+</html>

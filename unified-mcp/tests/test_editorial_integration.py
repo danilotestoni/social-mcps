@@ -172,6 +172,35 @@ def test_visual_prompt_uses_only_the_named_section(heading):
     assert flow.visual_prompt_from_news(markdown) == "A green leaf"
 
 
+def test_inline_state_observes_legacy_approval_without_publishing(queue, monkeypatch):
+    monkeypatch.setenv("MCP_AUTH_TOKEN", "test-key")
+
+    async def scenario():
+        service, item = await ready(queue, approved=False)
+        service._dispatch = AsyncMock()
+        link = await service.review_link("nvidia")
+        review_id = link["review_id"]
+        condition = await service.review_state("nvidia", review_id)
+        assert not condition["approved"]
+        assert condition["image"]["sha256"] == item["editorial"]["image"]["sha256"]
+        with pytest.raises(flow.EditorialError, match="revisión cambió"):
+            await service.review_state("nvidia", "stale")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(EditorialHTTP(None, service)),
+                                     base_url=service.base_url) as browser:
+            response = await browser.get(link["review_url"], params={"channel": "threads"})
+            assert 'value="threads" checked' in response.text
+            assert 'value="facebook" checked' not in response.text
+            preview = await browser.get(condition["image"]["url"])
+            assert hashlib.sha256(preview.content).hexdigest() == condition["image"]["sha256"]
+            response = await browser.post(link["review_url"], data={
+                "version": item["version"], "action": "approve", "channel": "threads"})
+            assert response.status_code == 200
+        after = await service.review_state("nvidia", review_id)
+        assert after["approved"] and after["authorized_channels"] == ["threads"]
+        service._dispatch.assert_not_awaited()
+    asyncio.run(scenario())
+
+
 def test_two_concurrent_agents_make_only_one_external_call(queue, monkeypatch):
     monkeypatch.setenv("MCP_AUTH_TOKEN", "test-key")
     async def scenario():

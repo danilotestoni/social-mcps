@@ -868,7 +868,8 @@ if _ENABLED["QUEUE"]:
         """
         return await result_of(_editorial().bind(news_id, expected_version, generation_id, source_url, actor))
 
-    @mcp.tool()
+    @mcp.tool(meta={"ui": {"resourceUri": "ui://social-mcps/editorial-review.html"},
+                    "openai/outputTemplate": "ui://social-mcps/editorial-review.html"})
     async def editorial_request_review(news_id: str) -> dict:
         """Get a temporary (30 min) mobile-friendly human review link. Show it to the user.
         The page approves image+texts for the selected channels and can reconcile several channels at once.
@@ -876,6 +877,12 @@ if _ENABLED["QUEUE"]:
         The user inspects the actual image and explicitly authorizes selected channels.
         """
         return await result_of(_editorial().review_link(news_id))
+
+    @mcp.tool(annotations={"readOnlyHint": True},
+              meta={"ui": {"visibility": ["app"]}, "openai/widgetAccessible": True})
+    async def editorial_review_state(news_id: str, review_id: str) -> dict:
+        """Read the exact bound image, review copy, and persistent approval for the editorial card."""
+        return await result_of(_editorial().review_state(news_id, review_id))
 
     from urllib.parse import urlsplit
 
@@ -885,6 +892,16 @@ if _ENABLED["QUEUE"]:
     if _review_origin:
         _review_resource_metadata["ui"]["domain"] = _review_origin
         _review_resource_metadata["openai/widgetCSP"] = {"redirect_domains": [_review_origin]}
+
+    _inline_review_metadata = {"ui": {**_review_resource_metadata["ui"],
+                                      "csp": {"resourceDomains": [_review_origin] if _review_origin else []}},
+                               "openai/widgetCSP": {"resource_domains": [_review_origin] if _review_origin else [],
+                                                    "redirect_domains": [_review_origin] if _review_origin else []}}
+
+    @mcp.resource("ui://social-mcps/editorial-review.html", mime_type="text/html;profile=mcp-app",
+                  meta=_inline_review_metadata)
+    def editorial_review_component() -> str:
+        return (Path(__file__).parent / "web" / "editorial-review.html").read_text(encoding="utf-8")
 
     @mcp.resource("ui://social-mcps/editorial-publication.html", mime_type="text/html;profile=mcp-app",
                   meta=_review_resource_metadata)

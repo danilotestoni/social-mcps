@@ -216,6 +216,37 @@ class EditorialService:
                 "instruction": "El usuario debe abrir el enlace, inspeccionar la imagen y autorizar. "
                                "Los agentes nunca rellenan ni envían este formulario."}
 
+    async def review_state(self, news_id, review_id):
+        item = await self.queue.get_item(news_id)
+        editorial = item.get("editorial", {})
+        flow.check(editorial.get("review_id") == review_id and editorial.get("image"),
+                   "La revisión cambió. Solicita otra en el chat.")
+        flow.check(item.get("estado") != "descartada", "La noticia está descartada.")
+        await self.verify_review_assets(editorial)
+        image = editorial["image"]
+        approval = editorial.get("approval") or {}
+        approved = (approval.get("snapshot") == flow.snapshot(editorial)
+                    and editorial["payload_hash"] == flow.digest(editorial["payloads"])
+                    and editorial["content_hash"] == flow.content_hash(item)
+                    and approval.get("semantic_match") is True
+                    and approval.get("publication_authorized") is True)
+        def asset_data(asset, channel=None):
+            return {"url": self.asset_url(item, channel), "dimensions": asset.get("dimensions"),
+                    "format": asset.get("mime_type"), "sha256": asset["sha256"]}
+        return {
+            "news_id": news_id, "review_id": review_id, "date": item.get("fecha_prevista"),
+            "title": editorial["payloads"].get("wordpress", {}).get("title") or news_id,
+            "summary": item["contenido_markdown"].split("\n\n", 1)[0][:700],
+            "news_revision": editorial["news_revision"], "image_revision": editorial["image_revision"],
+            "approved": approved, "authorized_channels": approval.get("channels", []) if approved else [],
+            "image": asset_data(image),
+            "variants": {channel: asset_data(asset, channel)
+                         for channel, asset in image.get("variants", {}).items()},
+            "blocked_channels": image.get("blocked_channels", {}),
+            **{key: value for key, value in self.publication_summary(item).items()
+               if key in ("published", "unpublished")},
+        }
+
     async def reconcile(self, news_id, results, actor):
         from core.editorial_http import reconcile_many
         item = await self.queue.get_item(news_id)

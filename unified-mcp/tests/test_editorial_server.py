@@ -64,6 +64,13 @@ def test_tools_registered_without_approval_tool(server):
         assert {"editorial_resolve", "editorial_prepare", "editorial_bind_image",
                 "editorial_request_review", "editorial_publish"} <= tools.keys()
         assert not any("approve" in name for name in tools)
+        uri = "ui://social-mcps/editorial-review.html"
+        assert tools["editorial_request_review"].meta["ui"]["resourceUri"] == uri
+        assert tools["editorial_review_state"].meta["ui"]["visibility"] == ["app"]
+        listed = {str(resource.uri): resource for resource in await server.mcp.list_resources()}
+        assert listed[uri].mimeType == "text/html;profile=mcp-app"
+        served = list(await server.mcp.read_resource(uri))[0]
+        assert "ui/message" in served.content and "Autorizar en el formulario web" in served.content
         assert "non_editorial" in tools["facebook_publish_post"].inputSchema["properties"]
     asyncio.run(scenario())
 

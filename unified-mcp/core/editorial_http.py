@@ -182,7 +182,7 @@ def _channel_status(item, channel):
     return "", "Pendiente"
 
 
-def render_review(item, asset_url, variant_urls=None, publish_on_accept=False):
+def render_review(item, asset_url, variant_urls=None, publish_on_accept=False, selected_channels=None):
     esc = html.escape
     e = item["editorial"]
     payloads = e["payloads"]
@@ -247,7 +247,8 @@ def render_review(item, asset_url, variant_urls=None, publish_on_accept=False):
         heading, text = _payload_text(channel, payload, wordpress_url)
         is_published = tone == "ok"
         incompatibility = e["image"].get("blocked_channels", {}).get(channel)
-        checked = "" if is_published or incompatibility else " checked"
+        checked = "" if (is_published or incompatibility or
+                         (selected_channels is not None and channel not in selected_channels)) else " checked"
         disabled = " disabled" if is_published or incompatibility else ""
         count = ""
         if channel in LIMITS:
@@ -377,7 +378,9 @@ class EditorialHTTP:
             if publish_on_accept and e.get("publication_job"):
                 document = self._publication_result(item)
             else:
-                document = render_review(item, self.service.asset_url(item), variants, publish_on_accept)
+                query = parse_qs(scope.get("query_string", b"").decode("ascii"), keep_blank_values=True)
+                selected = set(query["channel"]) if "channel" in query and not publish_on_accept else None
+                document = render_review(item, self.service.asset_url(item), variants, publish_on_accept, selected)
             await self.respond(send, 200, document, "text/html; charset=utf-8",
                                referrer_policy=b"strict-origin" if publish_on_accept else b"no-referrer")
         except flow.EditorialError as exc:
